@@ -564,6 +564,58 @@ TEST(ReliableTransport, EstimateFollowsADropBelowWhatAnAppLimitedSenderSends) {
   EXPECT_LT(caught_up, 1'500'000u + 1'500'000u);
 }
 
+TEST(ReliableTransport, EstimateHoldsWhileAStillScreenOrTypingSendsLittleOnAJitteryPath) {
+  // 20 Mbps with 15 ms one way and up to 60 ms of jitter. Three seconds of a
+  // sender that fills it (a scroll), then three of the trickle a still screen
+  // sends (a small packet every 100 ms), then three of typing (1.5 kB a
+  // frame at 30 fps). The path did not change, so neither should the
+  // estimate much: before, one late round trip among the few the trickle
+  // gets back counted as a queue, or the smoothed round trip, which jitter
+  // keeps at twice the minimum, let the samples measured under load age out,
+  // and the estimate went to the sender's own rate (8 kbps).
+  net::LinkConditions c;
+  c.bandwidth_bps = 20'000'000;
+  c.delay_ms = 15;
+  c.jitter_ms = 60;
+  Sink sink;
+  auto [a, b] = net::MakeSimulatedLink(c, net::LinkConditions{.delay_ms = 15, .jitter_ms = 60, .seed = 2});
+  net::ReliableTransport host(std::move(a));
+  net::ReliableTransport viewer(std::move(b), {.client = true});
+  viewer.SetReceiver(sink.Fn());
+  const auto chunk = Pattern(20'000, 6);
+  const auto small = Pattern(300, 7);
+  const auto key = Pattern(1'500, 8);
+  const uint64_t t0 = capture::MonotonicMicros();
+  TransportStats st;
+  int64_t loaded = 0, lowest = INT64_MAX;
+  std::string trace;
+  uint64_t next_trace = 0, next_small = 0;
+  while (capture::MonotonicMicros() - t0 < 9'000'000) {
+    host.GetStats(&st);
+    const uint64_t t = capture::MonotonicMicros() - t0;
+    if (t >= next_trace) {
+      next_trace += 500'000;
+      trace += std::to_string(st.bandwidth_bps / 1000) + "k/" + std::to_string(st.rtt_us / 1000) + "ms ";
+    }
+    if (t < 3'000'000) {
+      if (st.queued_bytes < 60'000) host.Send(Channel::kVideo, chunk);
+      loaded = st.bandwidth_bps;
+    } else {
+      const bool typing = t >= 6'000'000;
+      if (t >= next_small) {
+        next_small = t + (typing ? 33'000 : 100'000);
+        host.Send(Channel::kVideo, typing ? key : small);
+      }
+      if (t >= 3'500'000) lowest = std::min(lowest, st.bandwidth_bps);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  std::printf("estimate under load %lld kbps, lowest while still or typing %lld kbps\nestimate/rtt every 500 ms: %s\n",
+              static_cast<long long>(loaded / 1000), static_cast<long long>(lowest / 1000), trace.c_str());
+  ASSERT_GT(loaded, 2'000'000);
+  EXPECT_GT(lowest, loaded / 2);
+}
+
 namespace {
 
 struct CursorRun {

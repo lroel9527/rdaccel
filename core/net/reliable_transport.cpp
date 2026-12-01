@@ -35,6 +35,17 @@ constexpr uint64_t kBwWindowRounds = 10;
 // as long as the queue delay, and ten of them would keep a stale, higher
 // rate for seconds after the path slows down (4 -> 1 Mbps took ~2.7 s).
 constexpr uint64_t kBwWindowUs = 1'000'000;
+// A queue that lowers the estimate shows in the last this many round trips,
+// every one of them well above the minimum. Jitter gives single high ones,
+// and on a jittery path (Wi-Fi) the smoothed round trip sits at twice the
+// minimum and more with no queue at all; a queue at the bottleneck keeps
+// each round trip high. Fewer round trips than this in the window (a still
+// screen sends a few small packets a second, typing a few a frame) cannot
+// show one: one late round trip among them took the estimate to the
+// sender's own rate (8 kbps on a 20 Mbps path, and the next scroll went out
+// at the floor with frames skipped). With 60 ms of jitter about 65% of the
+// round trips are past the line, 16 in a row about 0.1%.
+constexpr size_t kQueueSamples = 16;
 constexpr double kStartupGain = 2.885;
 constexpr double kProbeGains[8] = {1.25, 0.75, 1, 1, 1, 1, 1, 1};
 constexpr double kQueueDrainGain = 0.9;
@@ -322,6 +333,15 @@ uint64_t ReliableTransport::RecentMinRtt() const {
   uint64_t m = latest_rtt_;
   for (const auto& [t, r] : recent_rtt_) m = std::min(m, r);
   return m;
+}
+
+bool ReliableTransport::QueueStands() const {
+  if (min_rtt_ == 0 || recent_rtt_.size() < kQueueSamples) return false;
+  const uint64_t line = 2 * min_rtt_ + 20'000;
+  for (auto it = recent_rtt_.end() - kQueueSamples; it != recent_rtt_.end(); ++it) {
+    if (it->second <= line) return false;
+  }
+  return true;
 }
 
 bool ReliableTransport::PathQueued() const {
@@ -702,7 +722,7 @@ void ReliableTransport::OnRateSample(const SentPacket& p, uint64_t now) {
     // application-limited sample counts too: a sender below the old rate
     // would otherwise keep a stale estimate for seconds after a drop.
     const bool path_paced = ack_elapsed > send_elapsed + send_elapsed / 8;
-    const bool queued = min_rtt_ > 0 && RecentMinRtt() > 2 * min_rtt_ + 20'000;
+    const bool queued = QueueStands();
     if (((!p.app_limited || queued) && !p.cwnd_limited && path_paced) || rate >= bw_) {
       bw_samples_.push_back({round_, now, rate});
     }
@@ -725,7 +745,7 @@ void ReliableTransport::OnRateSample(const SentPacket& p, uint64_t now) {
   if (mode_ != Mode::kProbeBw || min_rtt_ == 0 ||
       RecentMinRtt() < min_rtt_ + std::max<uint64_t>(min_rtt_ / 2, 10'000)) {
     queue_since_ = 0;
-  } else if (queue_since_ == 0 && RecentMinRtt() > 2 * min_rtt_ + 20'000) {
+  } else if (queue_since_ == 0 && QueueStands()) {
     queue_since_ = now;
     queue_srtt_ = srtt_;
   }
@@ -741,11 +761,14 @@ void ReliableTransport::OnRateSample(const SentPacket& p, uint64_t now) {
   // whatever the last small burst showed (632 -> 72 kbps a second after the
   // first picture on a jittery 4 Mbps path, the bitrate kept at its floor).
   // A queue still ages them out, so a path that slowed down is followed: one
-  // that stands (queue_since_), or the smoothed round trip climbing, which
-  // shows it sooner (the recent minimum lags by design, as jitter must not
-  // count): below 400 kbps an application-limited 640 kbps sender saw its
-  // estimate hold for 1.9 s otherwise.
-  const bool hold = p.app_limited && queue_since_ == 0 && min_rtt_ > 0 && srtt_ < 2 * min_rtt_ + 20'000;
+  // that stands (QueueStands, which also starts queue_since_). Nothing else
+  // does: until 3.5.1 the smoothed round trip at twice the minimum did too,
+  // which is where it sits on a jittery path with no queue at all, so every
+  // still screen and every pause in typing threw the estimate measured under
+  // load away for the sender's own small rate (below 1 Mbps for 261 s of 308
+  // on a 20 Mbps path with 60 ms of jitter). A path's rate does not change
+  // while the screen is still; it shows when the sender fills it again.
+  const bool hold = p.app_limited && queue_since_ == 0 && !QueueStands();
   while (!hold && bw_samples_.size() > 1 && (bw_samples_.front().round + kBwWindowRounds < round_ ||
                                              bw_samples_.front().time < oldest)) {
     bw_samples_.pop_front();

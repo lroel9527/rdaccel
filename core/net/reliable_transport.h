@@ -237,6 +237,9 @@ class ReliableTransport final : public transport::ITransport {
   // a queue keeps every sample high.
   std::deque<std::pair<uint64_t, uint64_t>> recent_rtt_;  // {time, round trip}
   uint64_t RecentMinRtt() const;
+  // A queue standing at the bottleneck, as far as the estimate goes: the
+  // last kQueueSamples round trips all well above the minimum.
+  bool QueueStands() const;
 
   // BBR-style model.
   enum class Mode { kStartup, kDrain, kProbeBw } mode_ = Mode::kStartup;

@@ -7,6 +7,7 @@
 | 文件 | 作用 |
 | --- | --- |
 | `rdaccel_clip`（`rdaccel_clip.cpp`） | 录制、把示例场景生成片段、测评一个片段、取出某一帧、记下 Host 的每个决定 |
+| `rdaccel_clipnet`（`clip_net.cpp`） | 片段按真实时间经过模拟网络放给公开接口的 Host 和 Viewer：带宽估计、自适应码率、拥塞丢帧都在里面（见“经过模拟网络回放”） |
 | `clip.h` | 片段文件格式 |
 | `text_cells.h` | 测评用的文字格判断（见“怎么找文字格”） |
 | `compare.sh` | 当前代码和某个旧版本在一组片段上逐个对比 |
@@ -228,6 +229,22 @@ Host 记着对端每个像素是什么（无损、已完成的视频、其他视
 - 只在生成的桌面画面上核对过，没有在真实片段上逐格核对。
 
 `rdaccel_clip frame CLIP --index=N --out=FRAME.ppm --textmap=1` 取出一帧时把不是文字的格调暗到四分之一，文字格保持原色，并打印有多少格是文字，用来肉眼检查判断得对不对。
+
+## 经过模拟网络回放
+
+`eval` 直接把帧交给 `HostSession`，码率固定，网络是理想的：带宽估计、自适应码率和为拥塞跳过的帧它都看不到。`rdaccel_clipnet` 补上这一块：片段按录下的时间、带着录下的脏矩形交给公开接口的 `Host`，经 `CreateSimulatedNetwork` 到 `Viewer`，设置和 rdmachine 服务端默认的一样（60 fps，8 Mbps 上限，300 kbps 下限，自适应码率，默认文字模式）。屏幕不动时每 100 ms 把最后一帧再交一次，和屏幕采集时 Host 的空闲循环一样。
+
+```sh
+cmake --build build --target rdaccel_clipnet
+build/bin/rdaccel_clipnet clips/scroll.clip --bandwidth=20000000 --delay=15 --jitter=60 --loss=0.01 --verbose=1
+```
+
+- 网络：`--bandwidth`（bps，0 = 不限）、`--delay`（单程 ms，默认 2）、`--jitter`（ms）、`--loss`、`--queue-ms`；Host：`--text`、`--fps`、`--bitrate`、`--min-bitrate`、`--abr`。
+- `--verbose=1` 每秒一行：目标码率、带宽估计、往返时间、已发送、跳过的帧。
+- 残留：屏幕上一个 16 x 16 格不变 `--pause` 秒（默认 2.5）以后，Viewer 那格还差 20 dB 以上，记一次 `stale`；屏幕整个不动 `--pause` 秒时也比一次（`pause`）。片段放完再等 `--tail` 秒（默认 6），最后一行是那时的整屏对比。
+- `--dump=PREFIX` 写下前三次残留和最后的屏幕、Viewer 画面（PPM，只留在本机，和片段一样）。
+
+按真实时间跑，一个片段要多久就跑多久；几次一起跑会抢硬件编码器，要一个接一个跑。同样的设置两次结果不会逐字节相同（线程、模拟网络的时间），比较时看大的差别。
 
 ## 对比两个版本
 
