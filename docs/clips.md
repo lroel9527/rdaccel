@@ -176,7 +176,7 @@ soft 格再按这一格在原画面上有几种颜色分开：最多 16 种、17
 
 ### 实验选项
 
-`--refine=N` 和 `--still-refine=N` 改 `HostOptions::refine_frames`、`still_refine_frames`（默认 8、60），用来看细修和静止细修花多少、换来多少。`refine` 为 0 时不细修，静止细修也一起关掉。文字模式默认不细修（`text_refine`），这两项要和 `--text-refine=1` 一起才对文字模式起作用。`--text-video=BPS` 改文字模式的视频码率（`HostOptions::text_video_bps`，默认 500000；0 = 跟着带宽，3.5.2 之前的做法）。
+`--refine=N` 和 `--still-refine=N` 改 `HostOptions::refine_frames`、`still_refine_frames`（默认 8、60），用来看细修和静止细修花多少、换来多少。`refine` 为 0 时不细修，静止细修也一起关掉。文字模式默认不细修（`text_refine`），这两项要和 `--text-refine=1` 一起才对文字模式起作用。`--text-video=BPS` 改文字模式的视频码率（`HostOptions::text_video_bps`，默认 1000000；0 = 跟着带宽，3.5.2 之前的做法）。`--dump-at=MS,MS,...` 和 `--dump=PREFIX` 一起，把片段开始后这些时刻的屏幕和接收端画面存成 `PREFIX-MS-screen.ppm`、`-viewer.ppm`，用来看运动途中的样子（和 `--dump` 一样只留在本机）。结果里的 `encoder: N pictures dropped` 是编码器自己丢掉的画面数（码率低时 VideoToolbox 会丢）。
 
 文字模式的几项决定（`HostOptions`，见 [架构](architecture.md) 的“文字模式”）：
 

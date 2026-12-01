@@ -195,14 +195,16 @@ struct HostOptions {
   // estimate, a faster link only spent more on the same screen (a real
   // scroll took 2.3 MB at 0.3 Mbps, 6.3 MB at 8 Mbps), coding moving
   // pictures finer than anyone reads them. A still screen still comes out
-  // sharp: the encoder refines it once it rests. Measured on 7 clips at 2
-  // and 8 Mbps: 500 kbps kept the menu bar, the address bar and the Dock
-  // as sharp as 8 Mbps once still, and the traffic the same on both links;
-  // 300 kbps left the menu bar at 24 dB after a scroll on a 2 Mbps link.
-  // A QP floor instead (at 44, 51) blurred text that goes as video (on
+  // sharp: the encoder refines it once it rests. 1 Mbps (3.6.1): on 7 clips
+  // the menu bar, address bar and Dock are as sharp as at 8 Mbps once
+  // still, and the traffic the same on both links. 500 kbps (3.6.0) was too
+  // little for a scroll at 60 fps: the encoder dropped 860 of a real
+  // scroll's 1040 pictures (288 at 1 Mbps) and black text had colour
+  // fringes (2.1% of its strokes mid-scroll, 1.1% at 1 Mbps, 0.4% following
+  // 8 Mbps). A QP floor instead (44, 51) blurred text that goes as video (on
   // colour or translucent backgrounds) even when still. 0: follow the
   // estimate (up to 3.5.2).
-  int64_t text_video_bps = 500'000;
+  int64_t text_video_bps = 1'000'000;
   // Text mode's tiles (2..16 colours) go through the context model
   // (codec/context_tiles.h), about half the bytes of deflate on text. Only
   // for a viewer that decodes it (proto::kCapContextTiles); see

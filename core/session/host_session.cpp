@@ -195,10 +195,10 @@ struct HostSession::Frame {
     }
     return q;
   }
-  bool MovedInTainted(const Rect& tile_rect) const {
+  bool MovedInTainted(const Rect& tile_rect, uint8_t stale = 0xff) const {
     if (!any_tainted) return false;
     for (size_t k = 0; k < moves.size(); ++k) {
-      if (move_tainted[k] && Overlap(moves[k].dst, tile_rect)) return true;
+      if ((move_tainted[k] & stale) && Overlap(moves[k].dst, tile_rect)) return true;
     }
     return false;
   }
@@ -889,6 +889,15 @@ void HostSession::CodeMovedTile(Frame& f, size_t i, bool was_stale) {
   constexpr size_t kMaxResidualParts = 4;
   std::vector<Rect> to_code = f.residual[i];
   double min_share = 0.0;
+  // Text mode: a move from a tile whose picture the encoder dropped copies
+  // what the viewer had before it (rows a scroll uncovered a frame ago, never
+  // shown), and every later move carries it on. Owed, it would wait until
+  // the tile rests, which in a scroll is the end of it; so the whole tile
+  // goes with this picture. (Up to 3.5.2 owed tiles were sent at once and
+  // the next frame repaired it losslessly. 3.6.0 at 500 kbps: the encoder
+  // dropped 860 of a real scroll's 1040 pictures, and rows from earlier
+  // positions on the page were shown while it moved.)
+  if (f.text && f.MovedInTainted(c.rect, kStaleVideo)) to_code = {c.rect};
   // (Text mode only: without it the merged rect goes to video more often,
   // and normal mode's picture is not made softer for traffic.)
   if (f.text && f.hot[i] && to_code.size() > kMaxResidualParts) {
@@ -1866,8 +1875,7 @@ void HostSession::SetBitrate(int64_t bps) {
   options_.bitrate_bps = bps;
   // (Text mode: HostOptions::text_video_bps. A fixed allowance of 1 Mbps
   // once made a full-screen transition a second of blocks; since 3.5.0 the
-  // retake brings poor cells back: the switching clip at 500 kbps ends with
-  // 22 of 4840 cells below 25 dB, icons in the Dock, against 5 at 8 Mbps.)
+  // retake brings poor cells back.)
   encoder_->SetBitrate(VideoBitrate());
   for (auto& [stream, re] : region_enc_) {
     for (const auto& reg : regions_.regions()) {

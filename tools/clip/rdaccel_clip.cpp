@@ -585,12 +585,44 @@ int Eval(const Args& args) {
     last_ne_db = ne_db;
     last_ne = static_cast<double>(c_ne);
   };
+  std::vector<uint64_t> dump_at;
+  size_t dump_next = 0;
+  if (args.has("dump-at")) {
+    const std::string list = args.str("dump-at");
+    for (size_t p = 0; p < list.size();) {
+      const size_t q = list.find(',', p);
+      dump_at.push_back(std::strtoull(list.substr(p, q == std::string::npos ? std::string::npos : q - p).c_str(), nullptr, 10));
+      if (q == std::string::npos) break;
+      p = q + 1;
+    }
+    std::sort(dump_at.begin(), dump_at.end());
+  }
   auto submit = [&](uint64_t t, const std::vector<Rect>& dirty, bool resend) {
     const auto stats_before = host->stats();
     last_trace = {};
     host->OnFrame({{screen.data(), W, H, W * 4}, dirty, t});
     last_submit = t;
     measure(t);
+    // --dump-at=MS[,MS...] with --dump=PREFIX: the screen and what the
+    // viewer shows at those times into the clip (the first frame at or after
+    // each), as PREFIX-MS-screen.ppm and -viewer.ppm. Private, as --dump.
+    while (dump_next < dump_at.size() && (t - first_t) / 1000 >= dump_at[dump_next]) {
+      std::lock_guard<std::mutex> lock(mu);
+      const std::string base = args.str("dump") + "-" + std::to_string(dump_at[dump_next]);
+      for (int k = 0; k < 2; ++k) {
+        const auto& px = k == 0 ? screen : shown;
+        if (px.size() != static_cast<size_t>(W) * H * 4) continue;
+        std::FILE* f = std::fopen((base + (k == 0 ? "-screen.ppm" : "-viewer.ppm")).c_str(), "wb");
+        if (!f) continue;
+        std::fprintf(f, "P6 %d %d 255\n", W, H);
+        for (size_t i = 0; i < px.size(); i += 4) {
+          const uint8_t rgb[3] = {px[i + 2], px[i + 1], px[i]};
+          std::fwrite(rgb, 1, 3, f);
+        }
+        std::fclose(f);
+      }
+      ++dump_next;
+    }
     if (csv) {
       const auto a = host->stats();
       int64_t dpx = 0;
@@ -737,6 +769,7 @@ int Eval(const Args& args) {
   for (double v : pause_exact) pe += v;
   const auto s = host->stats();
   const double secs = static_cast<double>(end_t - first_t) / 1e6;
+  std::printf("  encoder: %llu pictures dropped\n", static_cast<unsigned long long>(s.encoder_drops));
   std::printf("%-22s %-6s %6.1f s %5llu frames +%4llu re-sent | sent %8.0f kB %6.0f kbps (video %7.0f, lossless %7.0f kB) | "
               "exact %5.1f%% PSNR %5.1f | %zu pauses: exact %5.1f%%\n",
               label.c_str(), text ? "saver" : "normal", secs, static_cast<unsigned long long>(frames),

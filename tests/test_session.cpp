@@ -911,6 +911,17 @@ struct Shown {
     }
     return bad;
   }
+  // Pixels that are neither `want` nor black (the fake decoder's video)
+  // once frame `id` has been shown: content from an earlier screen.
+  size_t Stale(const std::vector<uint8_t>& want, int w, int h, uint64_t id) {
+    std::unique_lock<std::mutex> lock(mu);
+    if (!cv.wait_for(lock, std::chrono::seconds(10), [&] { return last_id >= id; })) return SIZE_MAX;
+    size_t n = 0;
+    for (size_t i = 0; i < static_cast<size_t>(w) * h * 4; i += 4) {
+      n += std::memcmp(&want[i], &px[i], 3) != 0 && (px[i] | px[i + 1] | px[i + 2]) != 0;
+    }
+    return n;
+  }
 };
 
 // "Text": pixels of `colors` colours of one hue family, irregular enough
@@ -1586,6 +1597,53 @@ TEST(Session, TextModeSendsNothingLosslesslyWhileAPageScrolls) {
   EXPECT_EQ(shown.Differences(want, W, H, frames), "");
 }
 
+TEST(Session, TextModeDoesNotCarryRowsOfADroppedPictureAlongAScroll) {
+  // While a page scrolls, the rows each step uncovers come only in that
+  // frame's picture, and copies carry them on after. When the encoder drops
+  // that picture (VideoToolbox does at low rates: at 500 kbps most of a real
+  // scroll's pictures), the viewer still has what was there before, and the
+  // next copies carried it up the page; owed, it waited until the scroll
+  // stopped. A tile a move fills from such a tile goes whole with the next
+  // picture: nothing from an earlier position of the page is shown.
+  constexpr int W = 192, H = 240, kFps = 30, kStep = 40, kSteps = 8;  // (the fake codec's pictures are under 256)
+  auto [host_end, viewer_end] = transport::MakeLocalPipe();
+  auto enc = std::make_unique<FakeEncoder>();
+  FakeEncoder* raw = enc.get();
+  session::HostSession host(host_end.get(), std::move(enc), W, H,
+                            {.text_mode = true, .context_tiles = true, .fps = kFps, .bitrate_bps = 20'000'000});
+  session::ViewerSession viewer(nullptr, std::make_unique<FakeDecoder>());
+  Shown shown;
+  shown.Attach(viewer);
+  viewer.Attach(viewer_end.get());
+  std::vector<uint8_t> page(static_cast<size_t>(W) * (H + kStep * kSteps) * 4, 250);
+  uint32_t seed = 41;
+  for (int y = 4; y + 12 <= H + kStep * kSteps; y += 16) FillText(page, W, {8, y, W - 16, 10}, seed, 6);
+  for (size_t i = 3; i < page.size(); i += 4) page[i] = 255;
+  uint64_t t = 1'000'000;
+  auto show = [&](int offset, uint64_t dt) {
+    t += dt;
+    host.OnFrame({{page.data() + static_cast<size_t>(offset) * W * 4, W, H, W * 4}, {}, t});
+  };
+  auto want = [&](int offset) {
+    return std::vector<uint8_t>(page.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(offset) * W * 4),
+                                page.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(offset + H) * W * 4));
+  };
+  show(0, 0);
+  for (int i = 1; i <= kSteps; ++i) {
+    // The first step is exact (not yet motion); the rows the second
+    // uncovers never arrive, and the viewer still has the first's there.
+    if (i == 2) raw->drop_next = true;
+    show(i * kStep, i == 1 ? 500'000 : 1'000'000 / kFps);
+    if (i > 2) EXPECT_EQ(shown.Stale(want(i * kStep), W, H, host.stats().frames_encoded), 0u) << "step " << i;
+  }
+  EXPECT_EQ(host.stats().encoder_drops, 1u);
+  EXPECT_GT(host.stats().moved_tiles, 0u);  // the scroll went by copies
+  show(kStep * kSteps, 100'000);  // it stops: exact
+  const uint64_t frames = host.stats().frames_encoded;
+  PipeStopper stop{host_end, viewer_end};
+  EXPECT_EQ(shown.Differences(want(kStep * kSteps), W, H, frames), "");
+}
+
 TEST(Session, TextModeSendsWhatMovedOnlyOnceItHasRested) {
   // Text that renders again in every frame (no copies) goes to the encoder
   // and is owed. Its turn waits until the tile has stood for 100 ms: frames
@@ -1642,7 +1700,7 @@ TEST(Session, TextModeSendsWhatMovedOnlyOnceItHasRested) {
 }
 
 TEST(Session, TextModeCodesVideoAtAFixedBitrateWhateverTheBandwidth) {
-  // Data saver: the encoder gets text_video_bps (500 kbps) however fast the
+  // Data saver: the encoder gets text_video_bps (1 Mbps) however fast the
   // path, and less only when the bandwidth is lower. Normal mode, and text
   // mode with 0, follow the bandwidth; switching modes switches the rate.
   constexpr int W = 256, H = 256;
@@ -1651,16 +1709,16 @@ TEST(Session, TextModeCodesVideoAtAFixedBitrateWhateverTheBandwidth) {
   auto enc = std::make_unique<FakeEncoder>();
   enc->bitrate = &bitrate;
   session::HostSession host(host_end.get(), std::move(enc), W, H, {.text_mode = true, .bitrate_bps = 20'000'000});
-  EXPECT_EQ(bitrate, 500'000);
+  EXPECT_EQ(bitrate, 1'000'000);
   host.SetBitrate(8'000'000);
-  EXPECT_EQ(bitrate, 500'000);
+  EXPECT_EQ(bitrate, 1'000'000);
   host.SetBitrate(300'000);
   EXPECT_EQ(bitrate, 300'000);  // the estimate still caps it
   host.SetBitrate(8'000'000);
   host.SetTextMode(false);
   EXPECT_EQ(bitrate, 8'000'000);
   host.SetTextMode(true);
-  EXPECT_EQ(bitrate, 500'000);
+  EXPECT_EQ(bitrate, 1'000'000);
   PipeStopper stop{host_end, viewer_end};
 
   auto [host_end2, viewer_end2] = transport::MakeLocalPipe();
