@@ -767,6 +767,7 @@ void HostSession::DetectMotion(Frame& f) {
       f.moves = std::move(kept);
     }
   }
+  if (f.text) KeepMovesOutOfAreas(f);
   // The pixels' quality goes where the pixels go (the moves are final here).
   ledger_.ApplyMoves(f.moves);
   // A video area's picture covers all of its tiles, changed or not.
@@ -784,6 +785,59 @@ void HostSession::DetectMotion(Frame& f) {
         }
       }
       f.any_tainted |= f.move_tainted[k] != 0;
+    }
+  }
+}
+
+// Text mode: nothing is copied out of a video area. What the viewer shows
+// there is the last picture of the area's own stream: video quality, and a
+// picture behind whenever its encoder drops one. An area is whole tiles, so
+// one over a translucent toolbar also holds the top rows of the page under
+// it: scrolling down, every row of the page came out of the area by a copy
+// and was carried down the page at that quality (or from an earlier scroll
+// position), owed until the scroll stopped. The part of a move that would
+// take its pixels from an area is left to code like the rows a scroll
+// uncovers.
+void HostSession::KeepMovesOutOfAreas(Frame& f) {
+  if (f.moves.empty() || regions_.regions().empty()) return;
+  auto common = [](const Rect& a, const Rect& b) {
+    const int32_t x0 = std::max(a.x, b.x), y0 = std::max(a.y, b.y);
+    const int32_t x1 = std::min(a.right(), b.right()), y1 = std::min(a.bottom(), b.bottom());
+    return x0 < x1 && y0 < y1 ? Rect{x0, y0, x1 - x0, y1 - y0} : Rect{};
+  };
+  std::vector<tile::Move> kept;
+  std::vector<Rect> cut;  // what the moves no longer bring
+  for (const auto& m : f.moves) {
+    std::vector<Rect> parts{m.dst};
+    for (const auto& reg : regions_.regions()) {
+      // Where the area's pixels would land.
+      const Rect landing{reg.rect.x + m.dx, reg.rect.y + m.dy, reg.rect.w, reg.rect.h};
+      std::vector<Rect> next;
+      for (const Rect& p : parts) {
+        const Rect c = common(p, landing);
+        if (c.empty()) {
+          next.push_back(p);
+          continue;
+        }
+        cut.push_back(c);
+        if (c.y > p.y) next.push_back({p.x, p.y, p.w, c.y - p.y});
+        if (c.bottom() < p.bottom()) next.push_back({p.x, c.bottom(), p.w, p.bottom() - c.bottom()});
+        if (c.x > p.x) next.push_back({p.x, c.y, c.x - p.x, c.h});
+        if (c.right() < p.right()) next.push_back({c.right(), c.y, p.right() - c.right(), c.h});
+      }
+      parts = std::move(next);
+    }
+    for (const Rect& p : parts) kept.push_back({p, m.dx, m.dy});
+  }
+  if (cut.empty()) return;
+  f.moves = std::move(kept);
+  // (A tile that did not change and was made part of a move keeps what it
+  // shows: the copy brought the same pixels.)
+  for (size_t i = 0; i < f.changes.size(); ++i) {
+    if (!f.moved[i]) continue;
+    for (const Rect& c : cut) {
+      const Rect part = common(f.changes[i].rect, c);
+      if (!part.empty()) f.residual[i].push_back(part);
     }
   }
 }
@@ -1862,6 +1916,17 @@ int64_t HostSession::VideoBitrate() const {
 }
 
 int64_t HostSession::RegionBitrate(const Rect& r) const {
+  // Text mode: text_video_bps, like the full-screen encoder. It is the rate
+  // below which the encoder drops pictures (HostOptions::text_video_bps),
+  // and that does not go down with the size of the picture: with its share
+  // by size the area of a real scroll (576 x 128 of 1408 x 880) had
+  // 250 kbps and its encoder dropped 48 of 743 pictures; over the clip's
+  // 1284 frames 17092 cells (16 x 16, counted in every frame) were more
+  // than 20 dB from the screen in the area or copied out of it. At
+  // 500 kbps 2300, at 1 Mbps none.
+  if (options_.text_mode && options_.text_video_bps > 0) {
+    return options_.region_bitrate_bps > 0 ? std::min(options_.region_bitrate_bps, VideoBitrate()) : VideoBitrate();
+  }
   const double share = 2.0 * r.w * r.h / (static_cast<double>(width_) * height_);
   int64_t bps = static_cast<int64_t>(static_cast<double>(VideoBitrate()) * std::clamp(share, 0.25, 1.0));
   // A fixed area bitrate still has to fit the (adapted) budget.

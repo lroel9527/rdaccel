@@ -1733,6 +1733,120 @@ TEST(Session, TextModeCodesVideoAtAFixedBitrateWhateverTheBandwidth) {
   PipeStopper stop2{host_end2, viewer_end2};
 }
 
+TEST(Session, TextModeGivesAVideoAreaTheWholeVideoBitrate) {
+  // Data saver: an area's encoder gets text_video_bps like the full-screen
+  // one, not its share by size (here 6 of 20 tiles: 0.6 of the bitrate
+  // without text mode). At a quarter of 1 Mbps the area a real scroll opens
+  // over a toolbar dropped pictures and showed the page a few rows off.
+  for (const bool text : {false, true}) {
+    auto [host_end, viewer_end] = transport::MakeLocalPipe();
+    constexpr int W = 320, H = 256;
+    session::HostOptions opts;
+    opts.text_mode = text;
+    opts.refine_frames = 0;
+    opts.bitrate_bps = 20'000'000;
+    int64_t at_open = 0, now = 0;
+    opts.region_encoder_factory = [&](const codec::EncoderConfig& c, std::string*) {
+      at_open = c.bitrate_bps;
+      auto e = std::make_unique<FakeEncoder>();
+      e->bitrate = &now;
+      return e;
+    };
+    opts.region_params.window = 4;
+    opts.region_params.min_busy = 2;
+    opts.region_params.confirm = 1;
+    session::HostSession host(host_end.get(), std::make_unique<FakeEncoder>(), W, H, opts);
+    std::vector<uint8_t> px(static_cast<size_t>(W) * H * 4, 50);
+    uint64_t t = 1'000'000;
+    ASSERT_TRUE(host.OnFrame({{px.data(), W, H, W * 4}, {}, t}));
+    uint32_t seed = 1;
+    for (int i = 0; i < 10; ++i) {
+      for (int y = 64; y < 192; ++y) {
+        for (int x = 64; x < 256; ++x) {
+          seed = seed * 1664525u + 1013904223u;
+          std::memcpy(&px[(static_cast<size_t>(y) * W + x) * 4], &seed, 3);
+        }
+      }
+      t += 16'667;
+      ASSERT_TRUE(host.OnFrame({{px.data(), W, H, W * 4}, {}, t}));
+    }
+    ASSERT_EQ(host.stats().regions_opened, 1u) << "text " << text;
+    EXPECT_EQ(at_open, text ? 1'000'000 : 12'000'000);
+    host.SetBitrate(300'000);  // the estimate still caps it
+    EXPECT_EQ(now, text ? 300'000 : 180'000);
+    host.SetBitrate(8'000'000);
+    EXPECT_EQ(now, text ? 1'000'000 : 4'800'000);
+    PipeStopper stop{host_end, viewer_end};
+  }
+}
+
+TEST(Session, TextModeCopiesNothingOutOfAVideoArea) {
+  // A film (or a translucent toolbar over a scrolling page) has an area of
+  // its own, in whole tiles, so the area also holds the top rows of the
+  // page under it. Scrolling down, each row of the page first shows in the
+  // area and then leaves it; a copy would take it from the area's picture
+  // (the fake decoder's black; with a real one video quality, and a picture
+  // behind when the encoder drops one) and the next copies carry it down the
+  // page. The rows that leave the area are coded like the rows a scroll
+  // uncovers: below the area the viewer shows the page, in every frame.
+  constexpr int W = 240, H = 240, kFps = 30, kStep = 8, kSteps = 10, kFilm = 100, kArea = 128;
+  auto [host_end, viewer_end] = transport::MakeLocalPipe();
+  session::HostOptions opts{.text_mode = true, .context_tiles = true, .fps = kFps, .bitrate_bps = 20'000'000};
+  opts.region_encoder_factory = [](const codec::EncoderConfig&, std::string*) { return std::make_unique<FakeEncoder>(); };
+  opts.region_params.window = 4;
+  opts.region_params.min_busy = 2;
+  opts.region_params.confirm = 1;
+  session::HostSession host(host_end.get(), std::make_unique<FakeEncoder>(), W, H, opts);
+  session::ViewerSession viewer(nullptr, std::make_unique<FakeDecoder>());
+  viewer.SetDecoderFactory([] { return std::make_unique<FakeDecoder>(); });
+  Shown shown;
+  shown.Attach(viewer);
+  viewer.Attach(viewer_end.get());
+  const int page_rows = H - kFilm + kStep * kSteps;
+  std::vector<uint8_t> page(static_cast<size_t>(W) * page_rows * 4, 250);
+  uint32_t seed = 41, noise = 1;
+  for (int y = 2; y + 10 <= page_rows; y += 12) FillText(page, W, {8, y, W - 16, 8}, seed, 4);
+  for (size_t i = 3; i < page.size(); i += 4) page[i] = 255;
+  std::vector<uint8_t> px(static_cast<size_t>(W) * H * 4, 255);
+  uint64_t t = 1'000'000;
+  // The film plays in every frame; the page under it shows from `offset`.
+  auto show = [&](int offset, uint64_t dt) {
+    for (int y = 0; y < kFilm; ++y) {
+      for (int x = 0; x < W; ++x) {
+        noise = noise * 1664525u + 1013904223u;
+        std::memcpy(&px[(static_cast<size_t>(y) * W + x) * 4], &noise, 3);
+      }
+    }
+    std::memcpy(&px[static_cast<size_t>(kFilm) * W * 4], &page[static_cast<size_t>(offset) * W * 4],
+                static_cast<size_t>(H - kFilm) * W * 4);
+    t += dt;
+    host.OnFrame({{px.data(), W, H, W * 4}, {}, t});
+  };
+  // Pixels below the area that are not the screen's.
+  auto wrong_below = [&] {
+    const uint64_t id = host.stats().frames_encoded;
+    std::unique_lock<std::mutex> lock(shown.mu);
+    if (!shown.cv.wait_for(lock, std::chrono::seconds(10), [&] { return shown.last_id >= id; })) return SIZE_MAX;
+    size_t n = 0;
+    for (size_t i = static_cast<size_t>(kArea) * W * 4; i < static_cast<size_t>(W) * H * 4; i += 4) {
+      n += std::memcmp(&px[i], &shown.px[i], 3) != 0;
+    }
+    return n;
+  };
+  show(kStep * kSteps, 0);
+  for (int i = 0; i < 6; ++i) show(kStep * kSteps, 1'000'000 / kFps);
+  ASSERT_EQ(host.stats().regions_opened, 1u);
+  ASSERT_EQ(wrong_below(), 0u);
+  const uint64_t moved_before = host.stats().moved_tiles;
+  for (int i = 1; i <= kSteps; ++i) {
+    show(kStep * (kSteps - i), 1'000'000 / kFps);  // the page moves down
+    EXPECT_EQ(wrong_below(), 0u) << "step " << i;
+  }
+  EXPECT_GT(host.stats().moved_tiles, moved_before);  // the scroll went by copies
+  EXPECT_EQ(host.stats().regions_opened, 1u);
+  PipeStopper stop{host_end, viewer_end};
+}
+
 TEST(Session, TextModeDoesNotSendThePageAgainAfterAScrollPastAPhoto) {
   // A scroll is one copy of the page, and it was as good as the worst tile
   // under it: with one photo (video quality) on the page, every tile counted

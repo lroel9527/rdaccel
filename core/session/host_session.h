@@ -204,6 +204,10 @@ struct HostOptions {
   // 8 Mbps). A QP floor instead (44, 51) blurred text that goes as video (on
   // colour or translucent backgrounds) even when still. 0: follow the
   // estimate (up to 3.5.2).
+  // A video area's encoder gets all of it, whatever the area's size. Up to
+  // 3.6.2 it got its share by size, a quarter at least: 250 kbps for the
+  // area a real scroll opens over a translucent toolbar and the top rows of
+  // the page under it (see RegionBitrate).
   int64_t text_video_bps = 1'000'000;
   // Text mode: the rows a scroll uncovers (horizontal strips, and crumbs up
   // to 16 pixels high, that a move leaves to code in a moving tile) go out
@@ -341,6 +345,7 @@ class HostSession {
   void StoreLeavingTiles(Frame& f);
   void ClassifyChanges(Frame& f);
   void DetectMotion(Frame& f);
+  void KeepMovesOutOfAreas(Frame& f);
   void CodeTiles(Frame& f);
   void AssemblePicture(Frame& f);
   bool EncodePicture(Frame& f, std::string* error, bool* done);

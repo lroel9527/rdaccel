@@ -447,6 +447,34 @@ int Eval(const Args& args) {
     }
   };
 
+  // --audit=1 also counts, in every frame, the cells that are far from the
+  // screen (below 20 dB) whatever the host's account: blocks of other
+  // content while something moves (rows from an earlier scroll position, an
+  // area a picture behind). Sampling a few frames misses them: they last a
+  // few frames each.
+  uint64_t far_cells = 0, far_frames = 0, far_most = 0;
+  uint32_t far_longest = 0;
+  std::vector<uint32_t> far_run;
+  auto far_from_screen = [&] {
+    far_run.resize(static_cast<size_t>(cols) * rows, 0);
+    uint64_t n = 0;
+    for (int32_t cy = 0; cy < rows; ++cy) {
+      for (int32_t cx = 0; cx < cols; ++cx) {
+        uint32_t& run = far_run[static_cast<size_t>(cy) * cols + cx];
+        uint64_t same = 0;
+        if (cell_error(cell_rect(cx, cy), same) >= 20.0) {
+          run = 0;
+          continue;
+        }
+        ++n;
+        far_longest = std::max(far_longest, ++run);
+      }
+    }
+    far_cells += n;
+    far_most = std::max(far_most, n);
+    ++far_frames;
+  };
+
   auto measure = [&](uint64_t t) {
     // Wait (briefly) until the viewer shows what the host sent. Some frames
     // never reach the screen as their own picture; then what the viewer
@@ -457,6 +485,7 @@ int Eval(const Args& args) {
     if (!caught_up) ++missed;
     if (shown.size() != screen.size()) return;
     if (audit && caught_up) audit_cells(t);
+    if (audit && caught_up) far_from_screen();
     if (last_q_t) {
       const double dt = static_cast<double>(t - last_q_t);
       w_exact += last_exact * dt;
@@ -771,6 +800,12 @@ int Eval(const Args& args) {
   const auto s = host->stats();
   const double secs = static_cast<double>(end_t - first_t) / 1e6;
   std::printf("  encoder: %llu pictures dropped\n", static_cast<unsigned long long>(s.encoder_drops));
+  if (audit) {
+    std::printf("  far from the screen: %llu cells below 20 dB, counted in each of %llu frames | most in one frame %llu, "
+                "longest %u frames in a row\n",
+                static_cast<unsigned long long>(far_cells), static_cast<unsigned long long>(far_frames),
+                static_cast<unsigned long long>(far_most), far_longest);
+  }
   std::printf("%-22s %-6s %6.1f s %5llu frames +%4llu re-sent | sent %8.0f kB %6.0f kbps (video %7.0f, lossless %7.0f kB) | "
               "exact %5.1f%% PSNR %5.1f | %zu pauses: exact %5.1f%%\n",
               label.c_str(), text ? "saver" : "normal", secs, static_cast<unsigned long long>(frames),
