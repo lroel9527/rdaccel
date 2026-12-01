@@ -1535,15 +1535,16 @@ std::vector<uint8_t> PageWithAPhoto(int w, int page_h) {
 
 }  // namespace
 
-TEST(Session, TextModeSendsNothingLosslesslyWhileAPageScrolls) {
+TEST(Session, TextModeSendsTheRowsAScrollUncoversAtTheQuickPass) {
   // A page of text scrolling a line a frame: copies bring what was there,
   // and the line each frame uncovers is new. Up to 3.5.2 that line went out
-  // losslessly (a scroll that copies did not count as motion, and thin rects
-  // were exempt), within a bucket that holds the whole bitrate: on a real
-  // scroll at 8 Mbps most of the traffic, for text that is gone a moment
-  // later. Now what a moving tile needs coded goes to the encoder, and the
-  // tiles that hold it are sent exactly once they have rested: with the
-  // first re-submit of the still screen, 100 ms after the last change.
+  // exactly, and tiles still scrolling were sent again on their owed turn;
+  // 3.6.0 and 3.6.1 sent it as video, where at data saver's fixed rate the
+  // encoder took most of it from what its last picture had there (the page
+  // a few rows off). Now it goes losslessly at the quick pass's 4 colours,
+  // with no picture, and the tiles that hold it are sent exactly once they
+  // have rested: with the first re-submit of the still screen, 100 ms after
+  // the last change.
   constexpr int W = 512, H = 448, kFps = 30, kStep = 16, kSteps = 20;
   auto [host_end, viewer_end] = transport::MakeLocalPipe();
   auto enc = std::make_unique<FakeEncoder>();
@@ -1574,13 +1575,14 @@ TEST(Session, TextModeSendsNothingLosslesslyWhileAPageScrolls) {
   const auto first = host.stats();
   const size_t pictures_first = pictures;
   for (int i = 2; i <= kSteps; ++i) {
+    const auto before = host.stats();
     show(i * kStep, 1'000'000 / kFps);
-    EXPECT_EQ(host.ShownQuality(new_line), 2) << "step " << i;  // video
-    EXPECT_EQ(pictures, pictures_first + static_cast<size_t>(i - 1)) << "step " << i;
+    EXPECT_EQ(host.ShownQuality(new_line), 2) << "step " << i;  // not exact yet
+    EXPECT_GT(host.stats().lossless_tiles, before.lossless_tiles) << "step " << i;
   }
   const auto moved = host.stats();
   EXPECT_GT(moved.moved_tiles, first.moved_tiles);
-  EXPECT_EQ(moved.lossless_tiles, first.lossless_tiles);        // not one lossless rect
+  EXPECT_EQ(pictures, pictures_first);                          // no picture
   EXPECT_EQ(moved.progressive_tiles, first.progressive_tiles);  // and no turn of an owed tile
   EXPECT_TRUE(host.work_pending());
   // It stops. One re-submit, and the text is exact.
@@ -1588,7 +1590,7 @@ TEST(Session, TextModeSendsNothingLosslesslyWhileAPageScrolls) {
   EXPECT_EQ(host.ShownQuality({0, 0, W, H}), 0);
   EXPECT_FALSE(host.work_pending());
   EXPECT_GT(host.stats().progressive_tiles, moved.progressive_tiles);
-  EXPECT_EQ(pictures, pictures_first + static_cast<size_t>(kSteps - 1));
+  EXPECT_EQ(pictures, pictures_first);
   std::vector<uint8_t> want(page.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(kStep * kSteps) * W * 4),
                             page.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(kStep * kSteps + H) * W * 4));
   for (size_t i = 3; i < want.size(); i += 4) want[i] = 255;
@@ -1738,8 +1740,8 @@ TEST(Session, TextModeDoesNotSendThePageAgainAfterAScrollPastAPhoto) {
   // again, which the viewer showed exactly already, and the photo was coded,
   // refined and polished a second time. Per pixel, the text is exact and the
   // photo, polished before the scroll, is as good as it gets. Only the rows
-  // the scroll brought in came as video (nothing of a moving tile is sent
-  // losslessly): the tiles they ended in, the bottom row, are sent again.
+  // the scroll brought in came at the quick pass's colours (lossless, not
+  // exact): the tiles they ended in, the bottom row, are sent again.
   constexpr int W = 512, H = 448, kFps = 30, kStep = 3, kSteps = 20;
   auto [host_end, viewer_end] = transport::MakeLocalPipe();
   auto enc = std::make_unique<FakeEncoder>();
@@ -1768,7 +1770,7 @@ TEST(Session, TextModeDoesNotSendThePageAgainAfterAScrollPastAPhoto) {
   const auto moved = host.stats();
   const size_t pictures_moved = pictures;
   EXPECT_GT(moved.moved_tiles, before.moved_tiles);
-  EXPECT_GT(pictures_moved, pictures_before);  // the new rows
+  EXPECT_EQ(pictures_moved, pictures_before);  // the new rows: the quick pass, no picture
   EXPECT_EQ(moved.progressive_tiles, before.progressive_tiles);  // no turns while it moves
   settle(kStep * kSteps);
   const auto after = host.stats();

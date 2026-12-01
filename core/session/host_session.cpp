@@ -169,6 +169,7 @@ struct HostSession::Frame {
   double lossless_budget = 0, lossless_spent = 0, lossless_raw = 0;
   bool over_lossless_budget = false;
   bool last_coarse = false;            // the last rect went out at the quick pass's colours
+  bool revealing = false;              // coding the rows a move uncovered (CodeMovedTile)
   std::vector<uint8_t> prev_tile;      // the previous frame's pixels of the tile being coded
   std::vector<size_t> refine_after;    // changes that went to video whole
   std::vector<uint8_t> recoded;        // per tile, text mode: coded this frame
@@ -911,11 +912,15 @@ void HostSession::CodeMovedTile(Frame& f, size_t i, bool was_stale) {
     to_code = {Rect{x0, y0, x1 - x0, y1 - y0}};
     min_share = 0.5;  // the cache only if it covers most of it (else crumbs again)
   }
+  f.revealing = true;
   for (const Rect& r : to_code) {
     for (const Rect& part : PaintFromSlot(f, c, r, min_share, q)) {
-      if (CodeRect(f, c, part, f.hot[i])) q = kRough;
+      // (At the quick pass's colours it is lossless but not the tile's own,
+      // and what copies take from it later must be owed as well.)
+      if (CodeRect(f, c, part, f.hot[i]) || f.last_coarse) q = kRough;
     }
   }
+  f.revealing = false;
   // Text mode: what was copied from video quality may be text that went as
   // video while it moved; it is owed exactly like the tile it came from
   // (which is not where it was any more). Whether it was, is looked up
@@ -1136,6 +1141,10 @@ int HostSession::CodeRectAs(Frame& f, const tile::TileChange& c, const Rect& r, 
   const bool in_motion = InMotion(f, idx);
   if (in_motion) {
     palette = codec::ExtractPalette(f.in.bgra, r, 1, t);
+    if (!palette && f.revealing && (r.w > r.h || r.h <= 16) && options_.text_motion_coarse > 0) {
+      palette = codec::ExtractReducedPalette(f.in.bgra, r, options_.text_motion_coarse, options_.lossless_max_colors, 4096, t,
+                                             &f.last_coarse);
+    }
     if (!palette) {
       ledger_.Owe(idx);
       ++f.trace.video_motion;

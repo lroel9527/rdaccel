@@ -205,6 +205,16 @@ struct HostOptions {
   // colour or translucent backgrounds) even when still. 0: follow the
   // estimate (up to 3.5.2).
   int64_t text_video_bps = 1'000'000;
+  // Text mode: the rows a scroll uncovers (horizontal strips, and crumbs up
+  // to 16 pixels high, that a move leaves to code in a moving tile) go out
+  // losslessly at this many colours, the quick pass, and are sent exactly
+  // once the tile has rested. Tall narrow strips (beside a dragged window)
+  // are new in every frame and stay video. As video,
+  // at text_video_bps, the encoder took most of such a strip from what its
+  // last picture had there, the same page a few rows off: blocks of an
+  // earlier scroll position stayed put while the page moved, and text came
+  // out smeared along the scroll. 0: video, as in 3.6.0 and 3.6.1.
+  int text_motion_coarse = 4;
   // Text mode's tiles (2..16 colours) go through the context model
   // (codec/context_tiles.h), about half the bytes of deflate on text. Only
   // for a viewer that decodes it (proto::kCapContextTiles); see
