@@ -200,8 +200,11 @@ int Frame(const Args& args) {
 // The experiments eval and decisions take. How much the refinement and the
 // still-screen polish cost and give (HostOptions::refine_frames,
 // still_refine_frames). Text mode's decisions (HostOptions): --split-cells=0
-// --text-refine=1 is text mode as it was up to rdaccel 3.0.1.
+// --text-refine=1 is text mode as it was up to rdaccel 3.0.1. --text-video=BPS:
+// text mode's video bitrate (HostOptions::text_video_bps; 0 follows the
+// bandwidth, as up to 3.5.2).
 void SetExperiments(const Args& args, session::HostOptions& o) {
+  if (args.has("text-video")) o.text_video_bps = static_cast<int64_t>(args.num("text-video", 0));
   o.split_cells = static_cast<int>(args.num("split-cells", o.split_cells));
   o.split_hot = args.num("split-hot", o.split_hot ? 1 : 0) != 0;
   o.text_refine = args.num("text-refine", o.text_refine ? 1 : 0) != 0;

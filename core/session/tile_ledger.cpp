@@ -23,6 +23,7 @@ void TileLedger::Resize(int32_t width, int32_t height, int32_t cols, int32_t row
 void TileLedger::StartKeyframe() {
   for (TileState& t : tiles_) {
     t.owed = false;
+    t.moving = false;
     t.unflattened = false;
     t.stale = 0;
     t.coarse = false;

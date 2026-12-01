@@ -1155,8 +1155,11 @@ TEST(Session, TextModeLeavesNoPlaceholderBehindWhenTilesChangeBeforeTheirTurn) {
 TEST(Session, TextModeSendsTheWholeScreenAtOnceWhenThePathTakesIt) {
   // Saving traffic is not sending slowly: at a bitrate that covers a
   // screenful of text in half a second, the keyframe carries all of it. No
-  // placeholders, nothing owed afterwards, and a window dragged across the
-  // screen right away is exact in every frame it is shown.
+  // placeholders, nothing owed afterwards. A window dragged across the
+  // screen right away arrives by copies; the text it uncovers beside itself
+  // goes to the encoder while it moves (nothing of a moving tile is sent
+  // losslessly) and is exact once the window stops, with no placeholder at
+  // any time.
   constexpr int W = 640, H = 512, kFps = 30;
   auto [host_end, viewer_end] = transport::MakeLocalPipe();
   size_t pictures = 0;
@@ -1186,9 +1189,14 @@ TEST(Session, TextModeSendsTheWholeScreenAtOnceWhenThePathTakesIt) {
                   &page[(static_cast<size_t>(200 + y) * W + 300) * 4], 200 * 4);
     }
     host.OnFrame({{px.data(), W, H, W * 4}, {}, t});
-    EXPECT_FALSE(host.work_pending()) << "frame " << f;
   }
-  EXPECT_EQ(pictures, 1u);
+  EXPECT_GT(host.stats().moved_tiles, 0u);
+  // It stops: the Host's idle re-submits, 100 ms apart.
+  for (int f = 0; f < 20 && host.work_pending(); ++f) {
+    t += 100'000;
+    host.OnFrame({{px.data(), W, H, W * 4}, {}, t});
+  }
+  EXPECT_FALSE(host.work_pending());
   const uint64_t frames = host.stats().frames_encoded;
   PipeStopper stop{host_end, viewer_end};
   EXPECT_EQ(shown.Differences(px, W, H, frames), "");
@@ -1239,9 +1247,9 @@ TEST(Session, TextModeKeepsUpWithTextThatChangesEverywhereAndEndsUpExact) {
 
 TEST(Session, TextModeCodesMotionAsWithoutIt) {
   // A photo-like area that changes every frame, 20 kB pictures on a 20 Mbps
-  // path: a picture every frame, at the whole bitrate, as without text mode
-  // (a fixed video allowance made a full-screen transition a second of
-  // blocks). What it leaves is not refined or polished (text_refine): the
+  // path, with the video following the bandwidth (text_video_bps 0; the
+  // default fixed rate is TextModeCodesVideoAtAFixedBitrateWhateverThe
+  // Bandwidth): a picture every frame, as without text mode. What it leaves is not refined or polished (text_refine): the
   // tiles that kept changing went to the encoder whole and stayed rough, so
   // once they have been still for kRefreshDelay (6) frames they are owed and
   // coded once more (split by cells, where there were text), all four in
@@ -1258,7 +1266,7 @@ TEST(Session, TextModeCodesMotionAsWithoutIt) {
     enc->pictures = &pictures;
     enc->bitrate = &bitrate;
     session::HostSession host(host_end.get(), std::move(enc), W, H,
-                              {.text_mode = true, .text_refine = refine, .fps = kFps, .bitrate_bps = 20'000'000});
+                              {.text_mode = true, .text_refine = refine, .text_video_bps = 0, .fps = kFps, .bitrate_bps = 20'000'000});
     host.SetBitrate(20'000'000);
     EXPECT_EQ(bitrate, 20'000'000);
     std::vector<uint8_t> px(static_cast<size_t>(W) * H * 4, 250);
@@ -1516,13 +1524,164 @@ std::vector<uint8_t> PageWithAPhoto(int w, int page_h) {
 
 }  // namespace
 
+TEST(Session, TextModeSendsNothingLosslesslyWhileAPageScrolls) {
+  // A page of text scrolling a line a frame: copies bring what was there,
+  // and the line each frame uncovers is new. Up to 3.5.2 that line went out
+  // losslessly (a scroll that copies did not count as motion, and thin rects
+  // were exempt), within a bucket that holds the whole bitrate: on a real
+  // scroll at 8 Mbps most of the traffic, for text that is gone a moment
+  // later. Now what a moving tile needs coded goes to the encoder, and the
+  // tiles that hold it are sent exactly once they have rested: with the
+  // first re-submit of the still screen, 100 ms after the last change.
+  constexpr int W = 512, H = 448, kFps = 30, kStep = 16, kSteps = 20;
+  auto [host_end, viewer_end] = transport::MakeLocalPipe();
+  auto enc = std::make_unique<FakeEncoder>();
+  size_t pictures = 0;
+  enc->pictures = &pictures;
+  session::HostSession host(host_end.get(), std::move(enc), W, H,
+                            {.text_mode = true, .context_tiles = true, .fps = kFps, .bitrate_bps = 20'000'000});
+  session::ViewerSession viewer(nullptr, std::make_unique<FakeDecoder>());
+  Shown shown;
+  shown.Attach(viewer);
+  viewer.Attach(viewer_end.get());
+  std::vector<uint8_t> page(static_cast<size_t>(W) * (H + kStep * kSteps) * 4, 250);
+  uint32_t seed = 23;
+  for (int y = 4; y + 12 <= H + kStep * kSteps; y += 16) FillText(page, W, {8, y, W - 16, 10}, seed, 6);
+  uint64_t t = 1'000'000;
+  auto show = [&](int offset, uint64_t dt) {
+    t += dt;
+    host.OnFrame({{page.data() + static_cast<size_t>(offset) * W * 4, W, H, W * 4}, {}, t});
+  };
+  show(0, 0);
+  EXPECT_FALSE(host.work_pending());
+  const Rect new_line{8, H - kStep, W - 16, kStep};  // what each step uncovers
+  EXPECT_EQ(host.ShownQuality(new_line), 0);
+  // The first step, after half a second of a still screen, is not yet known
+  // to be motion: exact, as any change.
+  show(kStep, 500'000);
+  EXPECT_EQ(host.ShownQuality(new_line), 0);
+  const auto first = host.stats();
+  const size_t pictures_first = pictures;
+  for (int i = 2; i <= kSteps; ++i) {
+    show(i * kStep, 1'000'000 / kFps);
+    EXPECT_EQ(host.ShownQuality(new_line), 2) << "step " << i;  // video
+    EXPECT_EQ(pictures, pictures_first + static_cast<size_t>(i - 1)) << "step " << i;
+  }
+  const auto moved = host.stats();
+  EXPECT_GT(moved.moved_tiles, first.moved_tiles);
+  EXPECT_EQ(moved.lossless_tiles, first.lossless_tiles);        // not one lossless rect
+  EXPECT_EQ(moved.progressive_tiles, first.progressive_tiles);  // and no turn of an owed tile
+  EXPECT_TRUE(host.work_pending());
+  // It stops. One re-submit, and the text is exact.
+  show(kStep * kSteps, 100'000);
+  EXPECT_EQ(host.ShownQuality({0, 0, W, H}), 0);
+  EXPECT_FALSE(host.work_pending());
+  EXPECT_GT(host.stats().progressive_tiles, moved.progressive_tiles);
+  EXPECT_EQ(pictures, pictures_first + static_cast<size_t>(kSteps - 1));
+  std::vector<uint8_t> want(page.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(kStep * kSteps) * W * 4),
+                            page.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(kStep * kSteps + H) * W * 4));
+  for (size_t i = 3; i < want.size(); i += 4) want[i] = 255;
+  const uint64_t frames = host.stats().frames_encoded;
+  PipeStopper stop{host_end, viewer_end};
+  EXPECT_EQ(shown.Differences(want, W, H, frames), "");
+}
+
+TEST(Session, TextModeSendsWhatMovedOnlyOnceItHasRested) {
+  // Text that renders again in every frame (no copies) goes to the encoder
+  // and is owed. Its turn waits until the tile has stood for 100 ms: frames
+  // that come sooner (something else on the screen changes, here a caret a
+  // long way off) used to bring it at once, and while a page scrolls that
+  // is text paid for and replaced a frame later (a third of the lossless
+  // bytes of a real scroll at 8 Mbps). The caret itself is exact in every
+  // frame: it is not part of the motion.
+  constexpr int W = 640, H = 384, kFps = 30;
+  auto [host_end, viewer_end] = transport::MakeLocalPipe();
+  auto enc = std::make_unique<FakeEncoder>();
+  session::HostSession host(host_end.get(), std::move(enc), W, H,
+                            {.text_mode = true, .context_tiles = true, .fps = kFps, .bitrate_bps = 20'000'000});
+  session::ViewerSession viewer(nullptr, std::make_unique<FakeDecoder>());
+  Shown shown;
+  shown.Attach(viewer);
+  viewer.Attach(viewer_end.get());
+  std::vector<uint8_t> px(static_cast<size_t>(W) * H * 4, 250);
+  for (size_t i = 3; i < px.size(); i += 4) px[i] = 255;
+  uint32_t seed = 31;
+  uint64_t t = 1'000'000;
+  auto frame = [&](uint64_t dt) {
+    t += dt;
+    host.OnFrame({{px.data(), W, H, W * 4}, {}, t});
+  };
+  frame(0);
+  const Rect pane{0, 0, 384, 256};      // 6 x 4 tiles of text
+  const Rect caret{600, 340, 2, 14};    // in the last tile
+  for (int f = 0; f < 10; ++f) {
+    FillText(px, W, pane, seed, 6);
+    frame(1'000'000 / kFps);
+  }
+  EXPECT_EQ(host.ShownQuality(pane), 2);
+  const auto moved = host.stats();
+  // The pane stands; the caret blinks 33 and 66 ms later.
+  for (int f = 0; f < 2; ++f) {
+    for (int y = caret.y; y < caret.bottom(); ++y) {
+      for (int x = caret.x; x < caret.right(); ++x) std::memset(&px[(static_cast<size_t>(y) * W + x) * 4], f == 0 ? 20 : 250, 3);
+    }
+    frame(1'000'000 / kFps);
+    EXPECT_EQ(host.ShownQuality(Rect{576, 320, 64, 64}), 0) << "caret frame " << f;
+    EXPECT_EQ(host.stats().progressive_tiles, moved.progressive_tiles) << "caret frame " << f;
+    EXPECT_EQ(host.ShownQuality(pane), 2) << "caret frame " << f;
+  }
+  EXPECT_TRUE(host.work_pending());
+  // 100 ms after the pane's last change.
+  frame(34'000);
+  EXPECT_EQ(host.stats().progressive_tiles, moved.progressive_tiles + 24);
+  EXPECT_EQ(host.ShownQuality(pane), 0);
+  EXPECT_FALSE(host.work_pending());
+  const uint64_t frames = host.stats().frames_encoded;
+  PipeStopper stop{host_end, viewer_end};
+  EXPECT_EQ(shown.Differences(px, W, H, frames), "");
+}
+
+TEST(Session, TextModeCodesVideoAtAFixedBitrateWhateverTheBandwidth) {
+  // Data saver: the encoder gets text_video_bps (500 kbps) however fast the
+  // path, and less only when the bandwidth is lower. Normal mode, and text
+  // mode with 0, follow the bandwidth; switching modes switches the rate.
+  constexpr int W = 256, H = 256;
+  auto [host_end, viewer_end] = transport::MakeLocalPipe();
+  int64_t bitrate = 0;
+  auto enc = std::make_unique<FakeEncoder>();
+  enc->bitrate = &bitrate;
+  session::HostSession host(host_end.get(), std::move(enc), W, H, {.text_mode = true, .bitrate_bps = 20'000'000});
+  EXPECT_EQ(bitrate, 500'000);
+  host.SetBitrate(8'000'000);
+  EXPECT_EQ(bitrate, 500'000);
+  host.SetBitrate(300'000);
+  EXPECT_EQ(bitrate, 300'000);  // the estimate still caps it
+  host.SetBitrate(8'000'000);
+  host.SetTextMode(false);
+  EXPECT_EQ(bitrate, 8'000'000);
+  host.SetTextMode(true);
+  EXPECT_EQ(bitrate, 500'000);
+  PipeStopper stop{host_end, viewer_end};
+
+  auto [host_end2, viewer_end2] = transport::MakeLocalPipe();
+  int64_t bitrate2 = 0;
+  auto enc2 = std::make_unique<FakeEncoder>();
+  enc2->bitrate = &bitrate2;
+  session::HostSession follows(host_end2.get(), std::move(enc2), W, H,
+                               {.text_mode = true, .text_video_bps = 0, .bitrate_bps = 20'000'000});
+  EXPECT_EQ(bitrate2, 20'000'000);
+  PipeStopper stop2{host_end2, viewer_end2};
+}
+
 TEST(Session, TextModeDoesNotSendThePageAgainAfterAScrollPastAPhoto) {
   // A scroll is one copy of the page, and it was as good as the worst tile
   // under it: with one photo (video quality) on the page, every tile counted
   // as copied from video, and once the scroll stopped all the text went out
   // again, which the viewer showed exactly already, and the photo was coded,
   // refined and polished a second time. Per pixel, the text is exact and the
-  // photo, polished before the scroll, is as good as it gets.
+  // photo, polished before the scroll, is as good as it gets. Only the rows
+  // the scroll brought in came as video (nothing of a moving tile is sent
+  // losslessly): the tiles they ended in, the bottom row, are sent again.
   constexpr int W = 512, H = 448, kFps = 30, kStep = 3, kSteps = 20;
   auto [host_end, viewer_end] = transport::MakeLocalPipe();
   auto enc = std::make_unique<FakeEncoder>();
@@ -1549,13 +1708,18 @@ TEST(Session, TextModeDoesNotSendThePageAgainAfterAScrollPastAPhoto) {
   const size_t pictures_before = pictures;
   for (int i = 1; i <= kSteps; ++i) show(i * kStep);
   const auto moved = host.stats();
+  const size_t pictures_moved = pictures;
   EXPECT_GT(moved.moved_tiles, before.moved_tiles);
+  EXPECT_GT(pictures_moved, pictures_before);  // the new rows
+  EXPECT_EQ(moved.progressive_tiles, before.progressive_tiles);  // no turns while it moves
   settle(kStep * kSteps);
   const auto after = host.stats();
-  // Nothing is sent again once it stops: no text, and no picture.
-  EXPECT_EQ(after.progressive_tiles, before.progressive_tiles);
-  EXPECT_EQ(after.lossless_tiles, moved.lossless_tiles);
-  EXPECT_EQ(pictures, pictures_before);
+  // Once it stops, the bottom row of tiles (60 new rows of pixels ended
+  // there) and no picture: the rest of the text and the photo are not sent
+  // again.
+  EXPECT_EQ(after.progressive_tiles, before.progressive_tiles + W / 64);
+  EXPECT_EQ(after.lossless_tiles, moved.lossless_tiles + W / 64);
+  EXPECT_EQ(pictures, pictures_moved);
   // The viewer shows the text exactly and the photo as it had it (black:
   // at this width the fake decoder paints nothing), 60 pixels further up.
   std::vector<uint8_t> want(page.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(kStep * kSteps) * W * 4),
@@ -1598,16 +1762,18 @@ TEST(Session, TextModeCodesAgainWhatScrolledBeforeItWasPolished) {
   for (int f = 0; f < 60 * kFps && (f < 10 || host.work_pending()); ++f) show(kStep * kSteps);
   EXPECT_FALSE(host.work_pending());
   EXPECT_GT(pictures, pictures_moving);
-  // Only the tiles the photo is in now (rows 1 to 3 of columns 5 and 6): the
-  // text around it was exact all along. Those tiles are split by cells
+  // Only the tiles the photo is in now (rows 1 to 3 of columns 5 and 6) and
+  // the bottom row, where the rows the scroll brought in ended (they came
+  // as video, like everything of a moving tile): the text around the photo
+  // was exact all along. The photo's tiles are split by cells
   // (split_cells), so the lines of text inside them, above and below the
   // photo, go out losslessly again (they came from video): lossless_tiles
   // counts rects, one run of cells per row of cells, at most 4 per re-coded
   // tile. A tile of text alone is never sent again.
   const auto after = host.stats();
   const uint64_t recoded = after.progressive_tiles - moved.progressive_tiles;
-  EXPECT_GE(recoded, 1u);
-  EXPECT_LE(recoded, 6u);
+  EXPECT_GE(recoded, 1u + W / 64);
+  EXPECT_LE(recoded, 6u + W / 64);
   EXPECT_GT(after.lossless_tiles, moved.lossless_tiles);
   EXPECT_LE(after.lossless_tiles - moved.lossless_tiles, 4 * recoded);
   // (The fake decoder paints nothing at this width: the photo stays black.)
@@ -2226,19 +2392,22 @@ TEST(Session, TextModeDoesNotSendThePageAgainAfterTwoScrollsPastAPhoto) {
   };
   show(0);
   settle(0);
-  const size_t pictures_before = pictures;
   int offset = 0;
   for (int scroll = 1; scroll <= 2; ++scroll) {
     const auto before = host.stats();
     for (int i = 1; i <= kSteps; ++i) show(offset += kStep);
     const auto moved = host.stats();
+    const size_t pictures_moved = pictures;
     EXPECT_GT(moved.moved_tiles, before.moved_tiles) << "scroll " << scroll;
     settle(offset);
     const auto after = host.stats();
     EXPECT_FALSE(host.work_pending()) << "scroll " << scroll;
-    EXPECT_EQ(after.progressive_tiles, before.progressive_tiles) << "scroll " << scroll;
-    EXPECT_EQ(after.lossless_tiles, moved.lossless_tiles) << "scroll " << scroll;
-    EXPECT_EQ(pictures, pictures_before) << "scroll " << scroll;
+    // The bottom row of tiles, where the rows this scroll brought in ended
+    // (as video while it moved), and no picture once it has stopped.
+    EXPECT_EQ(moved.progressive_tiles, before.progressive_tiles) << "scroll " << scroll;
+    EXPECT_EQ(after.progressive_tiles, before.progressive_tiles + W / 64) << "scroll " << scroll;
+    EXPECT_EQ(after.lossless_tiles, moved.lossless_tiles + W / 64) << "scroll " << scroll;
+    EXPECT_EQ(pictures, pictures_moved) << "scroll " << scroll;
   }
   // The text exact, the photo as the viewer had it (black), 120 pixels up.
   std::vector<uint8_t> want(page.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(offset) * W * 4),

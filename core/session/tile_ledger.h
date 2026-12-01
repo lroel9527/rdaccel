@@ -25,6 +25,7 @@
 // tile or pixel marked worse than it is costs a re-send; one marked better
 // stays as it is for good, as nothing would look at it again.
 
+#include <algorithm>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -72,6 +73,16 @@ inline constexpr uint8_t kUnpolished = 255;
 // may still be changing until then).
 inline constexpr uint64_t kRefreshDelay = 6;
 
+// Text mode: a tile that changes again less than this after its last change
+// is moving (a scroll, a dragged window, a film; see TileState::moving), and
+// one that moved has rested once it stood for this long. By time: frames
+// come only when the screen changes, so a line a second in a terminal has
+// every frame follow the one before. 100 ms is the Host's idle re-submit, so
+// what a scroll leaves owed goes out with the first frame after it; on a
+// real scroll at 8 Mbps 50 ms sent 2% more (pauses inside the scroll count
+// as stops), 200 and 300 ms the same within 0.2%, 100 ms later.
+inline constexpr uint64_t kMotionRestUs = 100'000;
+
 struct TileState {
   // --- What the viewer shows. ---
   uint8_t quality = kRough;
@@ -86,6 +97,11 @@ struct TileState {
   // Progressive keyframe: sent losslessly while its text is still in the
   // encoder's picture (flattened in one go at the end).
   bool unflattened = false;
+
+  // Text mode: its last change was part of motion (HostSession::
+  // ClassifyChanges): it went to the encoder whatever it holds, and what it
+  // is owed waits until it has rested (TileLedger::DueTurn).
+  bool moving = false;
 
   // --- Its plan. ---
   // To be sent again: losslessly where a palette takes it, else as video
@@ -174,6 +190,20 @@ class TileLedger {
   bool RoughWaiting(size_t idx) const {
     const TileState& t = tiles_[idx];
     return t.quality == kRough && t.refine == 0 && !t.owed;
+  }
+
+  // The tile's content has stood for kMotionRestUs by `now_us` (capture
+  // times, as born_us).
+  bool Rested(size_t idx, uint64_t now_us) const {
+    return now_us - std::min(now_us, tiles_[idx].born_us) >= kMotionRestUs;
+  }
+  // An owed tile's turn may come: at once, unless it moved (text mode), and
+  // then once it has rested. Sent while it moves, text is paid for and
+  // replaced a frame later: on a real scroll at 8 Mbps a third of the
+  // lossless bytes were turns of tiles that were still scrolling.
+  bool DueTurn(size_t idx, uint64_t now_us) const {
+    const TileState& t = tiles_[idx];
+    return t.owed && (!t.moving || Rested(idx, now_us));
   }
 
   size_t owed_count() const { return owed_count_; }

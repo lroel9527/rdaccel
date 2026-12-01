@@ -189,6 +189,20 @@ struct HostOptions {
   DecoderFactory mirror_decoder_factory = nullptr;
   int text_video_min_db = 30;
   int text_video_retakes = 3;
+  // Text mode: the video encoders' bitrate, whatever the bandwidth (a lower
+  // estimate still caps it). The lossless layer keeps bitrate_bps: text goes
+  // out as fast as before. Data saver is for saving traffic: following the
+  // estimate, a faster link only spent more on the same screen (a real
+  // scroll took 2.3 MB at 0.3 Mbps, 6.3 MB at 8 Mbps), coding moving
+  // pictures finer than anyone reads them. A still screen still comes out
+  // sharp: the encoder refines it once it rests. Measured on 7 clips at 2
+  // and 8 Mbps: 500 kbps kept the menu bar, the address bar and the Dock
+  // as sharp as 8 Mbps once still, and the traffic the same on both links;
+  // 300 kbps left the menu bar at 24 dB after a scroll on a 2 Mbps link.
+  // A QP floor instead (at 44, 51) blurred text that goes as video (on
+  // colour or translucent backgrounds) even when still. 0: follow the
+  // estimate (up to 3.5.2).
+  int64_t text_video_bps = 500'000;
   // Text mode's tiles (2..16 colours) go through the context model
   // (codec/context_tiles.h), about half the bytes of deflate on text. Only
   // for a viewer that decodes it (proto::kCapContextTiles); see
@@ -338,6 +352,7 @@ class HostSession {
   enum : int { kCodedLossless = 0, kCodedVideo = 1, kDeferred = 2 };
   int CodeRectAs(Frame& f, const tile::TileChange& c, const Rect& r, bool is_hot);
   int CodeRect(Frame& f, const tile::TileChange& c, const Rect& r, bool is_hot);
+  bool InMotion(const Frame& f, size_t idx) const;
   // Paints the parts of `r` (inside tile `c`) that equal what the tile's
   // last stored slot holds from that slot; returns the parts still to code.
   std::vector<Rect> PaintFromSlot(Frame& f, const tile::TileChange& c, const Rect& r, double min_share, uint8_t& q);
@@ -368,6 +383,7 @@ class HostSession {
                      uint64_t frame_id, std::vector<uint8_t>& out, size_t& bytes, size_t& pictures,
                      uint64_t& us);
   void FinishRegions(const std::vector<uint8_t>& busy, const std::vector<uint8_t>& changed, uint64_t now_us);
+  int64_t VideoBitrate() const;
   int64_t RegionBitrate(const Rect& r) const;
   void Send(transport::Channel ch, const proto::Message& m);
 

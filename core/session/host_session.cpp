@@ -394,7 +394,8 @@ void HostSession::PlanOwedWork(Frame& f) {
   // blurry while it moves, sharp once it stops.
   // (Text mode does not wait for a still screen: nothing there is taken
   // from the video meanwhile, and a clock or a spinner somewhere must not
-  // keep the rest at its quick pass.)
+  // keep the rest at its quick pass. A tile that moved waits until it has
+  // itself rested, see TileLedger::DueTurn.)
   if (!f.key && (quiet_ || f.text) && options_.lossless) {
     for (size_t i = 0; i < n_tiles; ++i) {
       if (ledger_.DueOwing(i, frame_no_) && !InArea(i)) ledger_.Owe(i);
@@ -402,7 +403,8 @@ void HostSession::PlanOwedWork(Frame& f) {
   }
   // Tiles the budget sent as video wait for a nearly still screen (they
   // would take from the video otherwise); a progressive keyframe goes on.
-  // In text mode they were not sent as video, so they need not wait.
+  // In text mode they were not sent as video, so they need not wait: only
+  // the ones that moved do, each until it has rested.
   if (!f.key && ledger_.owed_count() > 0 && (progressive_active_ || quiet_ || f.text)) {
     std::vector<uint8_t> listed(n_tiles, 0);
     for (const auto& c : f.changes) listed[TileIndex(c)] = 1;
@@ -435,6 +437,7 @@ void HostSession::PlanOwedWork(Frame& f) {
       const size_t idx = (start + k) % n_tiles;
       if (!ledger_[idx].owed || f.progressive_now[idx]) continue;
       if (listed[idx]) continue;  // changed anyway: coded normally below
+      if (f.text && !ledger_.DueTurn(idx, f.in.capture_time_us)) continue;  // still moving
       if (InArea(idx)) {
         // Became video: it will never be lossless.
         ledger_.Settle(idx);
@@ -624,10 +627,12 @@ void HostSession::ClassifyChanges(Frame& f) {
   const bool holding_back = late_us_.front() != 0 && f.in.capture_time_us - late_us_.front() <= 1'000'000;
   holding_back_ = holding_back;
   f.hot.assign(f.changes.size(), false);
+  std::vector<size_t> again;  // text mode: tiles that changed a moment ago too
   for (size_t i = 0; i < f.changes.size(); ++i) {
     uint8_t& n = seen_[f.changes[i].hash];
     if (n < 255) ++n;
-    TileState& t = ledger_[TileIndex(f.changes[i])];
+    const size_t idx = TileIndex(f.changes[i]);
+    TileState& t = ledger_[idx];
     // Hot: changed in the previous frame too, or, while frames are being
     // held back, hot not long ago. A tile that is only partly video (the
     // edge of a video window) does not change in every frame, and coded
@@ -637,13 +642,27 @@ void HostSession::ClassifyChanges(Frame& f) {
     // hold would only cost text that scrolls: it went as video more often.)
     f.hot[i] = !f.key && (frame_no_ - t.born <= 1 ||
                           (holding_back && t.hot_us != 0 && f.in.capture_time_us - t.hot_us <= kHotHoldUs));
+    // Text mode: it changes again before it has rested (while frames are
+    // held back they come further apart, and hot says the same).
+    if (f.text && !f.key && (holding_back ? f.hot[i] : t.born_us != 0 && !ledger_.Rested(idx, f.in.capture_time_us))) {
+      again.push_back(idx);
+    }
+    t.moving = false;
     t.hot_us = f.hot[i] ? f.in.capture_time_us : 0;
     t.born = frame_no_;
     t.born_us = f.in.capture_time_us;
   }
   size_t n_hot = 0;
   for (bool h : f.hot) n_hot += h;
-  f.mass_motion = f.text && n_hot > kTextMaxHotTiles;
+  // Text mode: more than a few such tiles are motion, whether copies bring
+  // them (a scroll, a dragged window) or not (a page that renders again, a
+  // film), and each of them is moving (TileState::moving). A tile that
+  // changes for the first time in such a frame is not: it cannot be told
+  // from a caret or a window that opens meanwhile.
+  f.mass_motion = again.size() > kTextMaxHotTiles;
+  if (f.mass_motion) {
+    for (size_t idx : again) ledger_[idx].moving = true;
+  }
   f.trace.hot = static_cast<int>(n_hot);
 }
 
@@ -694,10 +713,8 @@ void HostSession::DetectMotion(Frame& f) {
     }
     size_t moved_count = 0;
     for (bool b : f.moved) moved_count += b;
-    // (Tiles that are copied are not the ones in question.)
     size_t hot_unmoved = 0;
     for (size_t i = 0; i < f.changes.size(); ++i) hot_unmoved += f.hot[i] && !f.moved[i];
-    if (hot_unmoved <= kTextMaxHotTiles) f.mass_motion = false;
     f.trace.hot_unmoved = static_cast<int>(hot_unmoved);
     f.trace.moved = static_cast<int>(f.moves.size());
     const double frame_us = 1e6 / std::max(1, options_.fps);
@@ -963,7 +980,8 @@ bool HostSession::CodeFromSlot(Frame& f, size_t i, bool was_stale) {
 // (the picture has its lossless cells flattened, and taking the whole tile
 // from it again would paint over them).
 bool HostSession::CodeSplitTile(Frame& f, size_t i) {
-  if (options_.split_cells <= 0 || !f.text || (i < f.n_changed && f.hot[i] && (f.mass_motion || !options_.split_hot))) {
+  if (options_.split_cells <= 0 || !f.text ||
+      (i < f.n_changed && (InMotion(f, TileIndex(f.changes[i])) || (f.hot[i] && !options_.split_hot)))) {
     return false;
   }
   const tile::TileChange& c = f.changes[i];
@@ -1096,14 +1114,19 @@ int HostSession::CodeRectAs(Frame& f, const tile::TileChange& c, const Rect& r, 
   }
   codec::PaletteTile t;
   // Text mode: reduced colours. What changes every frame is exact while it
-  // is a few tiles (typing must not turn to video); as part of motion
-  // (see mass_motion) it follows the rule for hot tiles: exact with very
-  // few colours, else video now and, as it may be text, owed exactly.
+  // is a few tiles (typing must not turn to video). A tile that is moving
+  // (TileState::moving) sends nothing losslessly, whatever part of it this
+  // is (the rows a scroll uncovers, the strip beside a dragged window, a
+  // tile that renders again): video now and, as it may be text, owed
+  // exactly once it has rested. Only a rect of one colour stays as it is:
+  // a few bytes, where video would cost more and ring. (Up to 3.5.2 slivers
+  // and the tiles of a scroll that copies brought were exempt, and went out
+  // losslessly within the bucket, which holds the whole bitrate.)
   bool palette = false;
   f.last_coarse = false;
-  const bool in_motion = f.text && f.mass_motion && is_hot && !sliver && !f.key && !f.progressive_now[idx];
+  const bool in_motion = InMotion(f, idx);
   if (in_motion) {
-    palette = codec::ExtractPalette(f.in.bgra, r, max_colors, t);
+    palette = codec::ExtractPalette(f.in.bgra, r, 1, t);
     if (!palette) {
       ledger_.Owe(idx);
       ++f.trace.video_motion;
@@ -1208,6 +1231,12 @@ int HostSession::CodeRectAs(Frame& f, const tile::TileChange& c, const Rect& r, 
     }
   }
   return to_video();
+}
+
+// Text mode: tile `idx` changes in this frame as part of motion.
+bool HostSession::InMotion(const Frame& f, size_t idx) const {
+  const TileState& t = ledger_[idx];
+  return f.mass_motion && t.moving && t.born == frame_no_ && !f.key;
 }
 
 int HostSession::CodeRect(Frame& f, const tile::TileChange& c, const Rect& r, bool is_hot) {
@@ -1809,11 +1838,16 @@ uint8_t HostSession::QualityUnder(const Rect& r) const {
   return q;
 }
 
+int64_t HostSession::VideoBitrate() const {
+  if (options_.text_mode && options_.text_video_bps > 0) return std::min(options_.text_video_bps, options_.bitrate_bps);
+  return options_.bitrate_bps;
+}
+
 int64_t HostSession::RegionBitrate(const Rect& r) const {
   const double share = 2.0 * r.w * r.h / (static_cast<double>(width_) * height_);
-  int64_t bps = static_cast<int64_t>(static_cast<double>(options_.bitrate_bps) * std::clamp(share, 0.25, 1.0));
+  int64_t bps = static_cast<int64_t>(static_cast<double>(VideoBitrate()) * std::clamp(share, 0.25, 1.0));
   // A fixed area bitrate still has to fit the (adapted) budget.
-  if (options_.region_bitrate_bps > 0) bps = std::min(options_.region_bitrate_bps, options_.bitrate_bps);
+  if (options_.region_bitrate_bps > 0) bps = std::min(options_.region_bitrate_bps, VideoBitrate());
   return bps;
 }
 
@@ -1825,13 +1859,16 @@ void HostSession::SetTextMode(bool on) {
   // The mirror did not follow the pictures of normal mode: it measures
   // again from a keyframe.
   if (on && mirror_ && !mirror_->in_step()) force_keyframe_ = true;
+  SetBitrate(options_.bitrate_bps);  // text_video_bps applies in text mode only
 }
 
 void HostSession::SetBitrate(int64_t bps) {
   options_.bitrate_bps = bps;
-  // (Text mode as well: its video is coded as without it. A fixed video
-  // allowance of 1 Mbps made a full-screen transition a second of blocks.)
-  encoder_->SetBitrate(bps);
+  // (Text mode: HostOptions::text_video_bps. A fixed allowance of 1 Mbps
+  // once made a full-screen transition a second of blocks; since 3.5.0 the
+  // retake brings poor cells back: the switching clip at 500 kbps ends with
+  // 22 of 4840 cells below 25 dB, icons in the Dock, against 5 at 8 Mbps.)
+  encoder_->SetBitrate(VideoBitrate());
   for (auto& [stream, re] : region_enc_) {
     for (const auto& reg : regions_.regions()) {
       if (reg.stream == stream && re.enc) re.enc->SetBitrate(RegionBitrate(reg.rect));
