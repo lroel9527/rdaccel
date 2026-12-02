@@ -177,9 +177,12 @@ struct HostOptions {
   // again from a later picture, once the screen is nearly still and the
   // encoder has made no picture for half a second (it refines what it coded
   // coarsely only when its rate control is not paying for a busy picture).
-  // A retake that brings the cell no closer ends it: the encoder does no
-  // better there (colour at half resolution along a sharp colour edge). At
-  // most text_video_retakes since the cell's tile changed. Until 3.5 the one
+  // A retake that changes nothing ends it: the encoder does no better there
+  // (colour at half resolution along a sharp colour edge), and the cell
+  // stays poor, not finished (kPxLimit). At most text_video_retakes since
+  // the cell's tile changed (3 up to 3.6.4, when a retake also had to gain
+  // 1 dB: after a busy scroll the encoder brings a photo closer a little
+  // with each of five or six retakes). Until 3.5 the one
   // picture was finished whatever it was like: a picture coded while most
   // of the screen changed at once (an app switch, leaving full screen) at a
   // modest bitrate gave a hundred rects a kilobyte or two between them, and
@@ -188,7 +191,7 @@ struct HostOptions {
   using DecoderFactory = std::function<std::unique_ptr<codec::IHevcDecoder>()>;
   DecoderFactory mirror_decoder_factory = nullptr;
   int text_video_min_db = 30;
-  int text_video_retakes = 3;
+  int text_video_retakes = 8;
   // Text mode: the video encoders' bitrate, whatever the bandwidth (a lower
   // estimate still caps it). The lossless layer keeps bitrate_bps: text goes
   // out as fast as before. Data saver is for saving traffic: following the
@@ -310,11 +313,44 @@ class HostSession {
   // How the viewer has `r` as of the last frame: 0 = all of it from the
   // lossless layer (or a copy of that), 1 = some of it finished video (it
   // had its still-screen polish, or text mode measured it close to the
-  // screen), 2 = some of it other video (poor video waiting to be taken
-  // again included). For tools that measure (rdaccel_clip). Not thread-safe
+  // screen), 2 = some of it other video (poor video, to be taken again or
+  // left as it is, included). For tools that measure (rdaccel_clip). Not thread-safe
   // against OnFrame.
   int ShownQuality(const Rect& r) const {
     return ledger_.size() == 0 ? 2 : std::min<int>(ledger_.WorstPixel(r), 2);
+  }
+
+  // The host's account of the cell `r` lies in (inside one tile), for tools
+  // that measure whether anything is still coming for what the viewer shows
+  // there (rdaccel_clip eval --rest=1). Not thread-safe against OnFrame.
+  struct CellAccount {
+    uint8_t worst = kPxVideo;  // the worst pixel of `r` (kPxExact .. kPxVideo)
+    bool owed = false;         // its tile is in the owed queue
+    bool moving = false;       // ... and waits until it has rested (TileState::moving)
+    bool stale = false;        // its tile is stale (TileState::stale)
+    bool rough = false;        // its tile is rough (to be owed once it stands)
+    bool carried = false;      // a dropped picture's part of its tile goes with the next one
+    bool in_area = false;      // its tile is part of a video area
+    uint8_t retakes = 0;       // how often the cell's video was taken again
+    uint8_t measured = 0;      // what it last measured (quarters of a dB, 0 = not measured)
+    uint64_t born_us = 0;      // when the tile's content last changed
+  };
+  CellAccount AccountOf(const Rect& r) const {
+    CellAccount a;
+    if (ledger_.size() == 0) return a;
+    const size_t idx = static_cast<size_t>(r.y / kTileSize) * differ_.cols() + r.x / kTileSize;
+    const TileState& t = ledger_[idx];
+    a.worst = ledger_.WorstPixel(r);
+    a.owed = t.owed;
+    a.moving = t.moving;
+    a.stale = t.stale != 0;
+    a.rough = t.quality == kRough;
+    for (const auto& c : carry_video_tiles_) a.carried |= TileIndex(c) == idx;
+    a.in_area = InArea(idx);
+    a.retakes = const_cast<TileLedger&>(ledger_).retakes(r.x, r.y);
+    a.measured = const_cast<TileLedger&>(ledger_).measured(r.x, r.y);
+    a.born_us = t.born_us;
+    return a;
   }
 
   // The screen as of the last frame passed to OnFrame (BGRA, rows of
@@ -364,6 +400,7 @@ class HostSession {
   bool CodeFromSlot(Frame& f, size_t i, bool was_stale);
   bool CodeSplitTile(Frame& f, size_t i);
   void CodeWholeTile(Frame& f, size_t i);
+  std::vector<Rect> ChangedCells(const Frame& f, const tile::TileChange& c) const;
   // Codes `r` (all or part of tile `c`) losslessly if it has few colours,
   // else through the video encoder (see the definition). CodeRect also keeps
   // the pixels' quality up to date with what `r` is now.
@@ -425,11 +462,6 @@ class HostSession {
   // (switching clip, 1 Mbps).
   static constexpr uint64_t kRetakeRestUs = 500'000;
   uint64_t last_picture_us_ = 0;  // capture time of the last full-screen picture
-  // A cell still poor after a retake is taken again only if that retake
-  // brought it this much closer (dB): otherwise the encoder does no better
-  // there (colour at half resolution along sharp colour edges: an icon's
-  // outline stays at 22-25 dB whatever the bitrate).
-  static constexpr int kRetakeGainDb = 1;
   // Poor video taken again in one frame, at most this many tiles of it
   // (spreads the cost out, as kMaxRefreshPerFrame does).
   static constexpr size_t kMaxRetakeTilesPerFrame = 24;

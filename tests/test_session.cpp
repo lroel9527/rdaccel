@@ -2290,6 +2290,7 @@ struct TextRig {
   std::unique_ptr<transport::LocalPipeEndpoint> host_end, viewer_end;
   size_t pictures = 0;
   std::vector<uint8_t> input;  // the encoder's last picture (BGRA)
+  FakeEncoder* encoder = nullptr;  // the host's
   std::unique_ptr<session::HostSession> host;
   std::unique_ptr<session::ViewerSession> viewer;
   Shown shown;
@@ -2303,6 +2304,7 @@ struct TextRig {
     auto enc = std::make_unique<FakeEncoder>();
     enc->pictures = &pictures;
     enc->input = &input;
+    encoder = enc.get();
     o.fps = kFps;
     o.bitrate_bps = 20'000'000;
     if (mirror) {
@@ -2787,8 +2789,8 @@ TEST(Session, TextModeTakesPoorVideoAgainUntilItIsCloseToTheScreen) {
 TEST(Session, TextModeLeavesVideoAsItIsWhenARetakeBringsItNoCloser) {
   // A cell a retake brings no closer to the screen is as good as the
   // encoder makes it there (colour at half resolution along sharp colour
-  // edges): it is left as it is after that one retake, finished, and
-  // nothing more is sent.
+  // edges): it is left as it is after that one retake, and nothing more is
+  // sent. It is still poor, and the account says so: not finished video.
   MirrorLink link;
   link.always_starved = true;
   TextRig rig({.text_mode = true}, true, &link);
@@ -2799,7 +2801,8 @@ TEST(Session, TextModeLeavesVideoAsItIsWhenARetakeBringsItNoCloser) {
   rig.Frame();
   rig.Settle();
   EXPECT_EQ(rig.pictures, after_key + 1 + 1);
-  EXPECT_EQ(rig.host->ShownQuality(PhotoHalf(1, 0)), 1);
+  EXPECT_EQ(rig.host->ShownQuality(PhotoHalf(1, 0)), 2);
+  EXPECT_EQ(rig.host->AccountOf({64, 0, 16, 16}).worst, session::kPxLimit);
   EXPECT_FALSE(rig.host->work_pending());
   const size_t settled = rig.pictures;
   for (int f = 0; f < 10 * TextRig::kFps; ++f) rig.Frame();
@@ -2820,7 +2823,32 @@ TEST(Session, TextModeTakesVideoAgainAtMostTextVideoRetakesTimes) {
   rig.Frame();
   rig.Settle();
   EXPECT_EQ(rig.pictures, after_key + 1 + 2);
-  EXPECT_EQ(rig.host->ShownQuality(PhotoHalf(1, 0)), 1);
+  EXPECT_EQ(rig.host->ShownQuality(PhotoHalf(1, 0)), 2);  // poor, and left so
+  EXPECT_EQ(rig.host->AccountOf({64, 0, 16, 16}).worst, session::kPxLimit);
+  EXPECT_FALSE(rig.host->work_pending());
+}
+
+TEST(Session, TextModeTakesPoorVideoAgainWhileRetakesBringItAnyCloser) {
+  // After a busy stretch the encoder refines a still cell a little with
+  // each picture: a retake codes a source that did not change, and gets
+  // what the rate control has to spare. Up to 3.6.4 a retake that gained
+  // less than 1 dB ended it, and the cell counted as finished where it
+  // was: after a real fast scroll, cells of a photo at 16 dB that four more
+  // retakes brought to 23-30 dB. A cell is taken again while retakes change
+  // it at all.
+  MirrorLink link;
+  TextRig rig({.text_mode = true}, true, &link);
+  rig.Settle();
+  link.percent = {0, 5, 10, 15, 100};  // ~11 dB, then 0.45 dB closer with each retake, then the screen
+  const size_t after_key = rig.pictures;
+  uint32_t seed = 65;
+  TextBesidePhoto(rig.px, TextRig::W, 1, 0, seed);
+  rig.Frame();
+  EXPECT_EQ(rig.host->ShownQuality(PhotoHalf(1, 0)), 2);
+  rig.Settle();
+  EXPECT_EQ(rig.pictures, after_key + 1 + 4);
+  EXPECT_EQ(rig.host->ShownQuality(PhotoHalf(1, 0)), 1);  // finished: measured close to the screen
+  EXPECT_EQ(rig.host->AccountOf({64, 0, 16, 16}).worst, session::kPxPolished);
   EXPECT_FALSE(rig.host->work_pending());
 }
 
@@ -2963,4 +2991,159 @@ TEST(Session, TextModeTakesPoorVideoAgainWhenItComesBackFromTheCache) {
   EXPECT_EQ(rig.host->ShownQuality(PhotoHalf(1, 0)), 1);
   EXPECT_EQ(rig.host->stats().lossless_tiles, covered.lossless_tiles);
   EXPECT_FALSE(rig.host->work_pending());
+}
+
+// "Blurry while it moves, clear once it stops": what stands still is exact
+// (or measured) soon after it stopped, whatever else goes on around it.
+
+TEST(Session, TextModeSendsTheTextOfATileSentByCellsAgainWhenItsPictureIsDropped) {
+  // A tile of text with two cells of a photo in opposite corners goes by
+  // cells: the text losslessly, the rect around the photo cells (the whole
+  // tile) from the picture, where the text is flattened. The encoder drops
+  // that picture. The rect used to be listed with the next picture, which
+  // painted the flattened tile over the text the viewer had just received,
+  // and the tile counted as finished: on a real desktop a menu bar item
+  // stayed a block of its background colour until it next changed. Now the
+  // tile is owed whole, and its turn sends the text and lists the rect in
+  // one frame.
+  TextRig rig({.text_mode = true});
+  rig.Settle();
+  uint32_t seed = 71;
+  const Rect tile{64, 0, 64, 64};
+  FillStrokes(rig.px, TextRig::W, tile, seed);
+  FillNoise(rig.px, TextRig::W, {64, 0, 16, 16}, seed);
+  FillNoise(rig.px, TextRig::W, {112, 48, 16, 16}, seed);
+  const Rect text{80, 0, 48, 48};  // cells of text inside the rect around the photo cells
+  const size_t before = rig.pictures;
+  rig.encoder->drop_next = true;
+  rig.Frame();
+  EXPECT_EQ(rig.pictures, before);  // dropped
+  EXPECT_EQ(rig.Diff(text), 0u);    // the text came with the frame
+  EXPECT_TRUE(rig.host->work_pending());
+  rig.Settle();
+  EXPECT_GT(rig.pictures, before);
+  EXPECT_EQ(rig.Diff(text), 0u);
+  EXPECT_EQ(rig.host->ShownQuality(text), 0);
+  EXPECT_EQ(rig.host->ShownQuality(tile), 1);  // the photo cells: finished video
+  EXPECT_FALSE(rig.host->work_pending());
+}
+
+namespace {
+
+// A page that scrolls behind a box that stays put (a chat's input box, a
+// toolbar): the screen is the page from row `offset` on, with `box` painted
+// over it at `at`.
+struct PageBehindABox {
+  int w, h;
+  std::vector<uint8_t> page, box, screen;
+  Rect at;
+  PageBehindABox(int width, int height, int page_h, const Rect& box_at, uint32_t seed)
+      : w(width), h(height), page(static_cast<size_t>(width) * page_h * 4, 250),
+        box(static_cast<size_t>(box_at.w) * box_at.h * 4, 250), screen(static_cast<size_t>(width) * height * 4), at(box_at) {
+    for (int y = 4; y + 12 <= page_h; y += 16) FillText(page, w, {8, y, w - 16, 10}, seed, 6);
+    NewBox(seed);
+  }
+  void NewBox(uint32_t& seed) { FillText(box, at.w, {0, 0, at.w, at.h}, seed, 6); }
+  const std::vector<uint8_t>& At(int offset) {
+    std::memcpy(screen.data(), page.data() + static_cast<size_t>(offset) * w * 4, screen.size());
+    for (int y = 0; y < at.h; ++y) {
+      std::memcpy(&screen[(static_cast<size_t>(at.y + y) * w + at.x) * 4], &box[static_cast<size_t>(y) * at.w * 4],
+                  static_cast<size_t>(at.w) * 4);
+    }
+    for (size_t i = 3; i < screen.size(); i += 4) screen[i] = 255;
+    return screen;
+  }
+};
+
+}  // namespace
+
+TEST(Session, TextModeStillOwesATileThatMovedWhatStayedPutInIt) {
+  // A box of text fills the lower half of a row of tiles; the page behind
+  // it fills the rest of the screen. The box renders again in every frame
+  // for a moment (motion: its tiles go as video and are owed), then stands,
+  // and the page starts to scroll, a tile and a half a frame. The upper
+  // halves of the box's tiles now arrive by copies from tiles that are
+  // exact, and nothing in them is left to code: they used to count as exact,
+  // as good as what the copies brought, and what they were owed was dropped.
+  // The box stayed video for good (in a real chat window, the text of the
+  // input box until it next changed). A tile that moved is judged by the
+  // pixels it holds, always.
+  constexpr int W = 640, H = 448, kFps = 30, kStep = 96, kSteps = 3;
+  auto [host_end, viewer_end] = transport::MakeLocalPipe();
+  session::HostSession host(host_end.get(), std::make_unique<FakeEncoder>(), W, H,
+                            {.text_mode = true, .context_tiles = true, .fps = kFps, .bitrate_bps = 20'000'000});
+  session::ViewerSession viewer(nullptr, std::make_unique<FakeDecoder>());
+  Shown shown;
+  shown.Attach(viewer);
+  viewer.Attach(viewer_end.get());
+  const Rect box{0, 224, W, 32};  // the lower half of the tiles of row 3
+  uint32_t seed = 41;
+  PageBehindABox scene(W, H, H + kStep * kSteps, box, seed);
+  uint64_t t = 1'000'000;
+  auto show = [&](int step, uint64_t dt) {
+    t += dt;
+    host.OnFrame({{scene.At(step * kStep).data(), W, H, W * 4}, {}, t});
+  };
+  show(0, 0);
+  for (int k = 0; k < 20 && host.work_pending(); ++k) show(0, 100'000);
+  ASSERT_EQ(host.ShownQuality({0, 0, W, H}), 0);
+  for (int f = 0; f < 6; ++f) {
+    scene.NewBox(seed);
+    show(0, 1'000'000 / kFps);
+  }
+  ASSERT_EQ(host.ShownQuality(box), 2);  // in motion: video, owed
+  for (int i = 1; i <= kSteps; ++i) {
+    show(i, 1'000'000 / kFps);
+    EXPECT_TRUE(host.work_pending()) << "step " << i;
+  }
+  // It stops: the idle loop's re-submits until nothing is pending.
+  for (int k = 0; k < 20 && host.work_pending(); ++k) show(kSteps, 100'000);
+  EXPECT_EQ(host.ShownQuality(box), 0);
+  EXPECT_EQ(host.ShownQuality({0, 0, W, H}), 0);
+  const std::vector<uint8_t> want = scene.At(kSteps * kStep);
+  const uint64_t frames = host.stats().frames_encoded;
+  PipeStopper stop{host_end, viewer_end};
+  EXPECT_EQ(shown.Differences(want, W, H, frames), "");
+}
+
+TEST(Session, TextModeLeavesWhatStandsStillInATileThatMovesAsTheViewerHasIt) {
+  // A box of text fills the lower half of a row of tiles and stands; the
+  // upper half of those tiles renders again in every frame (a page moving
+  // behind the box in a way no copy explains). The tiles are motion and go
+  // to the encoder, and used to go whole: the box, which the viewer had
+  // exactly, turned to video in every frame and was exact again only once
+  // the whole tile had rested (in a real fast scroll of a chat, the input
+  // box after 8 to 10 s). Only the cells that changed are coded.
+  constexpr int W = 640, H = 448, kFps = 30;
+  auto [host_end, viewer_end] = transport::MakeLocalPipe();
+  session::HostSession host(host_end.get(), std::make_unique<FakeEncoder>(), W, H,
+                            {.text_mode = true, .context_tiles = true, .fps = kFps, .bitrate_bps = 20'000'000});
+  session::ViewerSession viewer(nullptr, std::make_unique<FakeDecoder>());
+  Shown shown;
+  shown.Attach(viewer);
+  viewer.Attach(viewer_end.get());
+  std::vector<uint8_t> px(static_cast<size_t>(W) * H * 4, 250);
+  for (size_t i = 3; i < px.size(); i += 4) px[i] = 255;
+  const Rect box{0, 224, W, 32}, above{0, 192, W, 32};  // the two halves of the tiles of row 3
+  uint32_t seed = 43;
+  FillText(px, W, box, seed, 6);
+  uint64_t t = 1'000'000;
+  auto frame = [&](uint64_t dt) {
+    t += dt;
+    host.OnFrame({{px.data(), W, H, W * 4}, {}, t});
+  };
+  frame(0);
+  for (int k = 0; k < 20 && host.work_pending(); ++k) frame(100'000);
+  ASSERT_EQ(host.ShownQuality(box), 0);
+  for (int f = 0; f < 10; ++f) {
+    FillText(px, W, above, seed, 6);
+    frame(1'000'000 / kFps);
+    EXPECT_EQ(host.ShownQuality(box), 0) << "frame " << f;
+  }
+  EXPECT_EQ(host.ShownQuality(above), 2);  // in motion: video, owed
+  for (int k = 0; k < 20 && host.work_pending(); ++k) frame(100'000);
+  EXPECT_EQ(host.ShownQuality({0, 0, W, H}), 0);
+  const uint64_t frames = host.stats().frames_encoded;
+  PipeStopper stop{host_end, viewer_end};
+  EXPECT_EQ(shown.Differences(px, W, H, frames), "");
 }

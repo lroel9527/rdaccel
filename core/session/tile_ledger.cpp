@@ -87,7 +87,7 @@ void TileLedger::NewContent(size_t idx) {
 
 void TileLedger::GiveUpPoor() {
   if (!poor_possible_) return;
-  std::replace(px_.begin(), px_.end(), kPxPoor, kPxPolished);
+  std::replace(px_.begin(), px_.end(), kPxPoor, kPxLimit);
   poor_possible_ = false;
 }
 

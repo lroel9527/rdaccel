@@ -58,6 +58,7 @@
 #include "platform.h"
 #include "scenes.h"
 #include "session/host_session.h"
+#include "tile/text_cell.h"
 #include "session/viewer_session.h"
 #include "text_cells.h"
 #include "transport/local_pipe.h"
@@ -225,6 +226,8 @@ int Eval(const Args& args) {
   const std::string label = args.str("label", args.positional());
   constexpr uint64_t kResubmitUs = 100'000;  // as the Host's idle loop
   constexpr uint64_t kPauseUs = 500'000;
+  constexpr uint64_t kIdlePollUs = 25'000;   // ... which looks this often
+  const bool old_idle = args.num("old-idle", 0) != 0;
 
   auto [host_end, viewer_end] = transport::MakeLocalPipe();
   std::string err;
@@ -336,6 +339,139 @@ int Eval(const Args& args) {
     }
     return true;
   };
+  // --rest=1: "blurry while it moves, clear once it stops", cell by cell.
+  // A cell (16 x 16, every cell of the screen) rests from each change of its
+  // pixels on the screen until the next. It is clear when the viewer shows
+  // it exactly, or from the lossless layer and close (sharp, as above), or,
+  // unless it is a text cell, within --rest-db (30) of the screen: what only
+  // video carries. (Text by the host's own rule, tile::LooksLikeText: the
+  // cells it sends losslessly whenever it looks at a tile by cells.) Timed from the change to the frame from
+  // which it stays clear until it changes again. A rest that lasted 300 ms,
+  // 1 s, 3 s is looked at at that age: not clear then, it counts as late,
+  // by what the host's account said of it (HostSession::AccountOf) after the
+  // last frame before that.
+  const bool rest_on = args.num("rest", 0) != 0;
+  const double rest_db = static_cast<double>(args.num("rest-db", 30));
+  const auto rest_list = static_cast<size_t>(args.num("rest-list", 10));
+  constexpr uint64_t kRestCheckUs[3] = {300'000, 1'000'000, 3'000'000};
+  static const char* const kRestCause[] = {"in a video area", "with a dropped picture", "owed, tile still moving",
+                                           "owed, waiting its turn", "poor video to be taken again",
+                                           "video, tile rough", "video, nothing planned", "finished video",
+                                           "lossless by the host's account", "poor video left as it is"};
+  constexpr int kRestCauses = 10;
+  struct RestCell {
+    uint64_t at = 0, clear_since = 0;
+    bool open = false, clear = false, text = false;
+    uint8_t checked = 0, cause = 0;
+    float db = 0;
+  };
+  struct RestLate {
+    double wait_ms, at_ms;
+    int32_t x, y;
+    bool text, cleared;
+    uint8_t cause;
+    float db;
+  };
+  std::vector<RestCell> rest;
+  std::vector<double> rest_ms;
+  std::vector<RestLate> rest_late_list;
+  uint64_t rest_periods = 0, rest_superseded = 0, rest_regressed = 0, rest_never = 0, rest_never_text = 0;
+  uint64_t rest_due[3] = {}, rest_late[3] = {}, rest_late_text[3] = {}, rest_why[3][kRestCauses] = {};
+  uint64_t rest_never_why[kRestCauses] = {};
+  uint64_t rest_bins[4][4] = {};  // per check and at the end: below 20 dB, 20-25, 25-30, text at 30 or more
+  auto rest_bin = [](float db) { return db < 20 ? 0 : db < 25 ? 1 : db < 30 ? 2 : 3; };
+  std::FILE* rest_csv = args.has("rest-csv") ? std::fopen(args.str("rest-csv").c_str(), "w") : nullptr;
+  if (rest_csv) std::fprintf(rest_csv, "x,y,at_ms,wait_ms,text,cleared,end,db,cause\n");
+  // --watch=x,y: the cell holding that pixel after every frame, when it or the host's account of it changed.
+  int32_t watch_x = -1, watch_y = -1;
+  if (args.has("watch")) std::sscanf(args.str("watch").c_str(), "%d,%d", &watch_x, &watch_y);
+  std::string watch_last;
+  auto rest_cause = [&](const Rect& r, uint64_t t) -> uint8_t {
+    const auto a = host->AccountOf(r);
+    if (a.in_area) return 0;
+    if (a.carried) return 1;
+    if (a.owed) return a.moving && t - std::min(t, a.born_us) < 100'000 ? 2 : 3;
+    if (a.worst == session::kPxPoor) return 4;
+    if (a.worst == session::kPxVideo) return a.rough ? 5 : 6;
+    if (a.worst == session::kPxLimit) return 9;
+    return a.worst == session::kPxPolished ? 7 : 8;
+  };
+  // The checks of cell `idx` that came due before `t` (or by `t`).
+  auto rest_check = [&](size_t idx, uint64_t t, bool by) {
+    RestCell& c = rest[idx];
+    for (int k = 0; k < 3; ++k) {
+      if (c.checked & (1 << k)) continue;
+      const uint64_t due = c.at + kRestCheckUs[k];
+      if (by ? due > t : due >= t) break;
+      c.checked |= static_cast<uint8_t>(1 << k);
+      ++rest_due[k];
+      if (c.clear) continue;
+      ++rest_late[k];
+      rest_late_text[k] += c.text;
+      ++rest_why[k][c.cause];
+      ++rest_bins[k][rest_bin(c.db)];
+    }
+  };
+  // The rest of cell `idx` ends at `t`: it changes, or the run is over.
+  auto rest_close = [&](size_t idx, const Rect& r, uint64_t t, bool end) {
+    RestCell& c = rest[idx];
+    if (!c.open) return;
+    rest_check(idx, t, end);
+    ++rest_periods;
+    const double wait_ms = static_cast<double>((c.clear ? c.clear_since : t) - c.at) / 1e3;
+    if (c.clear) {
+      rest_ms.push_back(wait_ms);
+    } else if (end) {
+      ++rest_never;
+      rest_never_text += c.text;
+      ++rest_never_why[c.cause];
+      ++rest_bins[3][rest_bin(c.db)];
+    } else {
+      ++rest_superseded;
+    }
+    if (rest_csv && wait_ms >= 100.0) {
+      std::fprintf(rest_csv, "%d,%d,%.0f,%.0f,%d,%d,%d,%.1f,%s\n", r.x, r.y, static_cast<double>(c.at - first_t) / 1e3, wait_ms,
+                   c.text ? 1 : 0, c.clear ? 1 : 0, end ? 1 : 0, c.db, c.clear ? "" : kRestCause[c.cause]);
+    }
+    if (wait_ms >= 300.0) {
+      rest_late_list.push_back({wait_ms, static_cast<double>(c.at - first_t) / 1e3, r.x, r.y, c.text, c.clear, c.cause, c.db});
+    }
+    c.open = false;
+  };
+  auto rest_measure = [&](uint64_t t) {
+    for (int32_t cy = 0; cy < rows; ++cy) {
+      for (int32_t cx = 0; cx < cols; ++cx) {
+        const size_t idx = static_cast<size_t>(cy) * cols + cx;
+        RestCell& c = rest[idx];
+        if (!c.open) continue;
+        rest_check(idx, t, false);
+        const Rect r = cell_rect(cx, cy);
+        uint64_t same = 0;
+        double se = 0;
+        for (int32_t y = r.y; y < r.bottom(); ++y) {
+          const size_t off = (static_cast<size_t>(y) * W + r.x) * 4;
+          for (int32_t x = 0; x < r.w; ++x) {
+            const size_t i = off + static_cast<size_t>(x) * 4;
+            const int d0 = shown[i] - screen[i], d1 = shown[i + 1] - screen[i + 1], d2 = shown[i + 2] - screen[i + 2];
+            same += (d0 | d1 | d2) == 0;
+            se += d0 * d0 + d1 * d1 + d2 * d2;
+          }
+        }
+        const bool exact = same == static_cast<uint64_t>(r.w) * r.h;
+        const double db = exact ? 99.0 : 10 * std::log10(255.0 * 255.0 * 3.0 * static_cast<double>(r.w) * r.h / se);
+        const bool clear = exact || (host->ShownQuality(r) == 0 && db >= kSoftDb) || (!c.text && db >= rest_db);
+        if (clear && !c.clear) c.clear_since = t;
+        rest_regressed += !clear && c.clear;
+        c.clear = clear;
+        if (!clear) {
+          c.cause = rest_cause(r, t);
+          c.db = static_cast<float>(db);
+        }
+        rest_check(idx, t, true);
+      }
+    }
+  };
+
   // A new clip frame is in `screen`, the one before it in `prev_screen`.
   auto new_screen = [&](uint64_t t) {
     cols = rdaccel::clip::TextCellCols(W);
@@ -345,12 +481,20 @@ int Eval(const Args& args) {
     changed_at.resize(n, 0);
     has_before.resize(n, 0);
     before.resize(screen.size());
+    rest.resize(n);
     const bool first = prev_screen.size() != screen.size();
     for (int32_t cy = 0; cy < rows; ++cy) {
       for (int32_t cx = 0; cx < cols; ++cx) {
         const size_t idx = static_cast<size_t>(cy) * cols + cx;
         const Rect r = cell_rect(cx, cy);
         const bool changed = first || !cell_equal(prev_screen, screen, r);
+        if (rest_on && changed) {
+          rest_close(idx, r, t, false);
+          rest[idx] = {};
+          rest[idx].at = t;
+          rest[idx].open = true;
+          rest[idx].text = tile::LooksLikeText({screen.data(), W, H, W * 4}, r);
+        }
         if (changed && !first) {
           for (int32_t y = r.y; y < r.bottom(); ++y) {
             const size_t off = (static_cast<size_t>(y) * W + r.x) * 4;
@@ -486,6 +630,7 @@ int Eval(const Args& args) {
     if (shown.size() != screen.size()) return;
     if (audit && caught_up) audit_cells(t);
     if (audit && caught_up) far_from_screen();
+    if (rest_on) rest_measure(t);
     if (last_q_t) {
       const double dt = static_cast<double>(t - last_q_t);
       w_exact += last_exact * dt;
@@ -633,6 +778,27 @@ int Eval(const Args& args) {
     host->OnFrame({{screen.data(), W, H, W * 4}, dirty, t});
     last_submit = t;
     measure(t);
+    if (watch_x >= 0 && shown.size() == screen.size()) {
+      const Rect r = cell_rect(watch_x / kTextCell, watch_y / kTextCell);
+      uint64_t same = 0;
+      const double db = cell_error(r, same);
+      const auto a = host->AccountOf(r);
+      char line[400];
+      std::snprintf(line, sizeof line, "%s %5.1f dB same %3llu | px %d owed %d moving %d stale %d rough %d carried %d area %d retakes %d measured %d "
+                    "| frame: motion %d video rects %d picture %d B retake rects %d lossless %d",
+                    text_cell[static_cast<size_t>(watch_y / kTextCell) * cols + watch_x / kTextCell] ? "text" : "    ", db,
+                    static_cast<unsigned long long>(same), a.worst, a.owed, a.moving, a.stale, a.rough, a.carried, a.in_area, a.retakes,
+                    a.measured, last_trace.mass_motion, last_trace.video_rects, static_cast<int>(last_trace.picture_bytes),
+                    last_trace.retake_rects, last_trace.lossless_rects);
+      const bool cell_changed = prev_screen.size() == screen.size() && !resend && !cell_equal(prev_screen, screen, r);
+      // (Only when the cell or its account changed: the frame's own numbers do not count.)
+      const std::string key(line, std::strcspn(line, "|") + 60);
+      if (cell_changed || key != watch_last) {
+        std::printf("  watch %7.0f ms%s%s born %7.0f: %s\n", (t - first_t) / 1e3, resend ? " re-sent" : "        ",
+                    cell_changed ? " CHANGED" : "        ", (static_cast<double>(a.born_us) - static_cast<double>(first_t)) / 1e3, line);
+      }
+      watch_last = key;
+    }
     // --dump-at=MS[,MS...] with --dump=PREFIX: the screen and what the
     // viewer shows at those times into the clip (the first frame at or after
     // each), as PREFIX-MS-screen.ppm and -viewer.ppm. Private, as --dump.
@@ -745,10 +911,20 @@ int Eval(const Args& args) {
       attached = true;
     }
     // The Host's idle loop between changes.
-    while (frames > 0 && clip.time_us() - last_submit >= kResubmitUs &&
-           (host->keyframe_pending() || host->work_pending(last_submit + kResubmitUs))) {
-      submit(last_submit + kResubmitUs, {}, true);
-      ++resent;
+    // (It looks every 25 ms, src/host.cpp: work that is not due yet, poor
+    // video waiting for the encoder to rest, comes due later in the pause.
+    // --old-idle=1: as before, the pause was given up at the first look that
+    // found nothing due, and poor video was not taken again in it.)
+    for (uint64_t t = last_submit + kResubmitUs; frames > 0 && t <= clip.time_us();) {
+      if (host->keyframe_pending() || host->work_pending(t)) {
+        submit(t, {}, true);
+        ++resent;
+        t = last_submit + kResubmitUs;
+      } else if (old_idle || !host->work_pending()) {
+        break;
+      } else {
+        t += kIdlePollUs;
+      }
     }
     prev_screen.swap(screen);
     screen = clip.frame();
@@ -762,12 +938,34 @@ int Eval(const Args& args) {
     std::fprintf(stderr, "no frames\n");
     return 1;
   }
-  // What is still owed once the clip ends (up to 3 s).
-  for (int k = 0; k < 30 && (host->keyframe_pending() || host->work_pending(last_submit + kResubmitUs)); ++k) {
-    submit(last_submit + kResubmitUs, {}, true);
-    ++resent;
+  // What is still owed once the clip ends: the idle loop goes on for up to
+  // --tail-ms (10 s) of a still screen, until nothing is pending. (Up to
+  // 3.6.4, and with --old-idle=1: at most 30 re-sends, and none once nothing
+  // was due at the next look, so poor video was mostly left as it was.)
+  const uint64_t tail_us = old_idle ? 0 : static_cast<uint64_t>(args.num("tail-ms", 10'000)) * 1000;
+  if (old_idle) {
+    for (int k = 0; k < 30 && (host->keyframe_pending() || host->work_pending(last_submit + kResubmitUs)); ++k) {
+      submit(last_submit + kResubmitUs, {}, true);
+      ++resent;
+    }
+  }
+  for (uint64_t t = last_submit + kResubmitUs; t <= clip_end + tail_us;) {
+    if (host->keyframe_pending() || host->work_pending(t)) {
+      submit(t, {}, true);
+      ++resent;
+      t = last_submit + kResubmitUs;
+    } else if (!host->work_pending()) {
+      break;
+    } else {
+      t += kIdlePollUs;
+    }
   }
   const uint64_t end_t = std::max(last_submit, clip_end) + kResubmitUs;
+  if (rest_on) {
+    for (int32_t cy = 0; cy < rows; ++cy) {
+      for (int32_t cx = 0; cx < cols; ++cx) rest_close(static_cast<size_t>(cy) * cols + cx, cell_rect(cx, cy), end_t, true);
+    }
+  }
   if (last_q_t) {
     const double dt = static_cast<double>(end_t - last_q_t);
     w_exact += last_exact * dt;
@@ -838,6 +1036,42 @@ int Eval(const Args& args) {
                 "%llu (after %.0f ms on average) | not exact at the end: %llu\n",
                 to_exact_ms.size(), at(0.5), at(0.95), at(1.0), static_cast<unsigned long long>(superseded),
                 superseded ? superseded_ms / static_cast<double>(superseded) : 0.0, static_cast<unsigned long long>(never));
+  }
+  if (rest_on) {
+    std::sort(rest_ms.begin(), rest_ms.end());
+    auto at = [&](double q) {
+      return rest_ms.empty() ? 0.0 : rest_ms[static_cast<size_t>(q * static_cast<double>(rest_ms.size() - 1))];
+    };
+    std::printf("  rest: %llu rests of cells | clear after: median %.0f ms, 95%% %.0f, 99%% %.0f, longest %.0f ms | changed again "
+                "before clear: %llu | clear, then not: %llu | not clear at the end: %llu (%llu text)\n",
+                static_cast<unsigned long long>(rest_periods), at(0.5), at(0.95), at(0.99), at(1.0),
+                static_cast<unsigned long long>(rest_superseded), static_cast<unsigned long long>(rest_regressed),
+                static_cast<unsigned long long>(rest_never), static_cast<unsigned long long>(rest_never_text));
+    for (int k = 0; k < 3; ++k) {
+      std::printf("  rest: not clear %4llu ms after the change: %llu of %llu rests that long (%llu text) |",
+                  static_cast<unsigned long long>(kRestCheckUs[k] / 1000), static_cast<unsigned long long>(rest_late[k]),
+                  static_cast<unsigned long long>(rest_due[k]), static_cast<unsigned long long>(rest_late_text[k]));
+      for (int w = 0; w < kRestCauses; ++w) {
+        if (rest_why[k][w]) std::printf(" %s %llu,", kRestCause[w], static_cast<unsigned long long>(rest_why[k][w]));
+      }
+      std::printf(" | below 20 dB %llu, 20-25 %llu, 25-30 %llu, text at 30 or more %llu\n", static_cast<unsigned long long>(rest_bins[k][0]),
+                  static_cast<unsigned long long>(rest_bins[k][1]), static_cast<unsigned long long>(rest_bins[k][2]),
+                  static_cast<unsigned long long>(rest_bins[k][3]));
+    }
+    std::printf("  rest: not clear at the end, by the host's account:");
+    for (int w = 0; w < kRestCauses; ++w) {
+      if (rest_never_why[w]) std::printf(" %s %llu,", kRestCause[w], static_cast<unsigned long long>(rest_never_why[w]));
+    }
+    std::printf(" | below 20 dB %llu, 20-25 %llu, 25-30 %llu, text at 30 or more %llu\n", static_cast<unsigned long long>(rest_bins[3][0]),
+                static_cast<unsigned long long>(rest_bins[3][1]), static_cast<unsigned long long>(rest_bins[3][2]),
+                static_cast<unsigned long long>(rest_bins[3][3]));
+    if (rest_csv) std::fclose(rest_csv);
+    std::sort(rest_late_list.begin(), rest_late_list.end(), [](const RestLate& a, const RestLate& b) { return a.wait_ms > b.wait_ms; });
+    for (size_t k = 0; k < rest_late_list.size() && k < rest_list; ++k) {
+      const RestLate& l = rest_late_list[k];
+      std::printf("  rest late: cell %4d,%4d changed at %6.0f ms, %s %6.0f ms%s | last: %.1f dB, %s\n", l.x, l.y, l.at_ms,
+                  l.cleared ? "clear after" : "not clear for", l.wait_ms, l.text ? " (text)" : "", l.db, kRestCause[l.cause]);
+    }
   }
   std::printf("  pictures: %llu (%llu with nothing new) | keyframes %.0f kB, new content %.0f, refinement %.0f, still polish "
               "%.0f, retakes %.0f, other %.0f kB | poor video: %llu cells measured poor, %llu rects taken again, "

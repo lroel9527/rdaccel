@@ -46,11 +46,18 @@ inline constexpr uint8_t kPxExact = 0;     // lossless, or a copy of that
 inline constexpr uint8_t kPxPolished = 1;  // video that is finished (polished, or text mode's picture
                                            // measured close to the screen)
 // Text mode: video measured far from the screen (HostOptions::
-// text_video_min_db), to be taken again from a later picture once the
-// screen is nearly still (the retake plan). It used to count as finished
-// whatever the picture was like, and a starved picture's blocks stayed.
-inline constexpr uint8_t kPxPoor = 2;
-inline constexpr uint8_t kPxVideo = 3;     // any other video: may be text that went as video in
+// text_video_min_db) that nothing more is planned for: retakes brought it no
+// closer (or cannot be made). Poor, and it says so: it is not finished. (Up
+// to 3.6.4 it counted as finished, after one retake that gained less than
+// 1 dB: cells of a photo stayed at 16 dB with nothing to tell them from
+// video that was close to the screen.)
+inline constexpr uint8_t kPxLimit = 2;
+// ... and video measured far from the screen that is to be taken again from
+// a later picture once the screen is nearly still (the retake plan). Until
+// 3.5 it counted as finished whatever the picture was like, and a starved
+// picture's blocks stayed.
+inline constexpr uint8_t kPxPoor = 3;
+inline constexpr uint8_t kPxVideo = 4;     // any other video: may be text that went as video in
                                            // motion or for want of budget, or a photo not yet refined
 
 // The cells video is measured and taken again by (16 x 16, as text mode
@@ -223,7 +230,8 @@ class TileLedger {
     return retakes_[static_cast<size_t>(y / kCellSize) * cell_cols_ + x / kCellSize];
   }
   // What the cell holding pixel (x, y) measured when its video was last
-  // taken from a picture (PSNR in dB, 0 = not measured since it changed).
+  // taken from a picture (PSNR in quarters of a dB, see MeasuredAs; 0 = not
+  // measured since it changed).
   uint8_t& measured(int32_t x, int32_t y) {
     return measured_[static_cast<size_t>(y / kCellSize) * cell_cols_ + x / kCellSize];
   }
@@ -232,8 +240,9 @@ class TileLedger {
   bool poor_possible() const { return poor_possible_; }
   void NotePoor() { poor_possible_ = true; }
   void ClearPoorPossible() { poor_possible_ = false; }
+  static uint8_t MeasuredAs(double db) { return static_cast<uint8_t>(std::clamp(db * 4.0, 1.0, 255.0)); }
   // Poor video is no longer followed (the pictures cannot be measured): it
-  // counts as finished, as before the measuring.
+  // stays as it is, poor (kPxLimit).
   void GiveUpPoor();
   struct Mix {
     bool exact = false;  // some pixel of it is exact

@@ -546,8 +546,8 @@ bool HostSession::PlanRetakesOfTile(Frame& f, size_t idx) {
         // Exact pixels share the cell (a scroll by other than a multiple of
         // 16 brought them): taken from a picture they would blur, and coding
         // the tile again whole delayed the text a scroll had left owed. Left
-        // as it is, as before 3.5. So is a cell retaken often enough.
-        ledger_.Replace(cell, kPxPoor, kPxPolished);
+        // as it is, poor. So is a cell retaken often enough.
+        ledger_.Replace(cell, kPxPoor, kPxLimit);
       } else {
         take = mix.poor;
       }
@@ -1027,18 +1027,25 @@ void HostSession::CodeMovedTile(Frame& f, size_t i, bool was_stale) {
   // pixel by pixel: a move is as good as the worst tile under its source,
   // and a scroll is one move of the whole page, so by tiles the page was
   // owed again after every scroll for one icon in it.
+  // (Also when every tile the copies came from is exact: the tile's own
+  // rows that stayed put need not be. With nothing left to code they were
+  // not looked at, the tile counted as exact, and what it was owed for was
+  // dropped: text that went as video while it moved stayed video for good.)
   bool owed = f.text && q != kExact;
-  if (owed && !tainted) {
+  if (f.text && !tainted) {
     const uint8_t worst = ledger_.WorstPixel(c.rect);
     if (worst == kPxExact) {
       q = kExact;
       owed = false;
-    } else if (worst == kPxPolished || worst == kPxPoor) {
-      // Text where it is text, and video that is finished: coding it
+    } else if (worst != kPxVideo) {
+      // Text where it is text, and video that was measured: coding it
       // again would send the same picture. (Poor video is taken again
       // where it is now, see PlanRetakes.)
-      q = std::max(q, kRefined);
+      q = q == kExact ? kRefined : std::max(q, kRefined);
       owed = false;
+    } else {
+      q = std::min(q, kRefined);
+      owed = true;
     }
   }
   t.quality = q;
@@ -1190,11 +1197,95 @@ bool HostSession::CodeSplitTile(Frame& f, size_t i) {
   return true;
 }
 
+// The 16 x 16 cells of tile `c` whose pixels differ from the previous frame
+// (f.prev_tile), as runs joined along rows and then down: `c.rect` alone if
+// all of them do.
+std::vector<Rect> HostSession::ChangedCells(const Frame& f, const tile::TileChange& c) const {
+  std::vector<Rect> runs;
+  bool all = true;
+  for (int32_t y = c.rect.y; y < c.rect.bottom(); y += kCellSize) {
+    const int32_t h = std::min(kCellSize, c.rect.bottom() - y);
+    bool open = false;
+    for (int32_t x = c.rect.x; x < c.rect.right(); x += kCellSize) {
+      const int32_t w = std::min(kCellSize, c.rect.right() - x);
+      bool changed = false;
+      for (int32_t row = y; row < y + h && !changed; ++row) {
+        changed = std::memcmp(f.in.bgra.data + static_cast<size_t>(row) * f.in.bgra.stride + static_cast<size_t>(x) * 4,
+                              f.prev_tile.data() + (static_cast<size_t>(row - c.rect.y) * kTileSize + (x - c.rect.x)) * 4,
+                              static_cast<size_t>(w) * 4) != 0;
+      }
+      all &= changed;
+      if (changed && open) {
+        runs.back().w += w;
+      } else if (changed) {
+        runs.push_back({x, y, w, h});
+      }
+      open = changed;
+    }
+  }
+  if (all) return {c.rect};
+  std::vector<Rect> merged;
+  for (const Rect& r : runs) {
+    bool joined = false;
+    for (Rect& m : merged) {
+      if (m.x == r.x && m.w == r.w && m.bottom() == r.y) {
+        m.h += r.h;
+        joined = true;
+        break;
+      }
+    }
+    if (!joined) merged.push_back(r);
+  }
+  return merged;
+}
+
 void HostSession::CodeWholeTile(Frame& f, size_t i) {
   const tile::TileChange& c = f.changes[i];
   TileState& t = ledger_[TileIndex(c)];
   // Text mode: a tile a scroll uncovered whole (FindScrolledBox).
   const bool uncovered = f.text && i < f.n_changed && Overlap(f.scrolled, c.rect);
+  // Text mode: of a tile that changes as part of motion, only the cells that
+  // changed are coded. What stands still in it (an input box the page
+  // scrolls behind, a toolbar) is on the viewer as it was, and stays so:
+  // coded whole, the tile took it to video or to the quick pass's colours in
+  // every frame of the scroll, text the viewer had exactly, and it was exact
+  // again only once the whole tile had rested (8 to 10 s into a real fast
+  // scroll). Not where the viewer does not have the tile as it was (stale),
+  // nor with refinement, which takes whole tiles from the pictures after.
+  if (f.text && i < f.n_changed && t.stale == 0 && f.refine_option == 0 && InMotion(f, TileIndex(c))) {
+    const std::vector<Rect> parts = ChangedCells(f, c);
+    // (Only where the viewer has all that stood exactly: the account of
+    // anything else in a moving tile is not kept by cells.)
+    int64_t changed_px = 0, exact_px = 0;
+    for (const Rect& r : parts) changed_px += static_cast<int64_t>(r.w) * r.h;
+    for (int32_t y = c.rect.y; y < c.rect.bottom(); ++y) {
+      const uint8_t* q = ledger_.PixelRow(y);
+      for (int32_t x = c.rect.x; x < c.rect.right(); ++x) exact_px += q[x] == kPxExact;
+    }
+    bool stood_exact = true;
+    for (const Rect& r : parts) {
+      for (int32_t y = r.y; y < r.bottom(); ++y) {
+        const uint8_t* q = ledger_.PixelRow(y);
+        for (int32_t x = r.x; x < r.right(); ++x) exact_px -= q[x] == kPxExact;
+      }
+    }
+    stood_exact = exact_px == static_cast<int64_t>(c.rect.w) * c.rect.h - changed_px;
+    if (!(parts.size() == 1 && parts[0] == c.rect) && stood_exact) {
+      bool coarse = false;
+      f.uncovered = uncovered;
+      for (const Rect& r : parts) {
+        // (In motion: a rect of one colour, the quick pass, or video and owed.)
+        const int how = CodeRect(f, c, r, f.hot[i]);
+        coarse |= how == kCodedLossless && f.last_coarse;
+      }
+      f.uncovered = false;
+      // By the pixels it holds now: what was coded, and what stood.
+      t.quality = ledger_.WorstPixel(c.rect) == kPxExact ? kExact : kRough;
+      t.coarse = coarse;
+      if (ledger_.WorstPixel(c.rect) == kPxVideo) ledger_.Owe(TileIndex(c));
+      return;
+    }
+  }
   f.uncovered = uncovered;
   const int how = CodeRect(f, c, c.rect, i < f.n_changed && f.hot[i]);
   f.uncovered = false;
@@ -1695,7 +1786,26 @@ bool HostSession::EncodePicture(Frame& f, std::string* error, bool* done) {
     // the frame as usual and list its video tiles with the next picture.
     // (A full refresh here made the next frame a keyframe, which made the
     // encoder drop more: at 1 Mbps most frames were lost that way.)
-    carry_video_tiles_.insert(carry_video_tiles_.end(), f.region_tiles.begin(), f.region_tiles.end());
+    // Text mode: not a part that holds pixels the viewer has exactly. That
+    // is the rect around the video cells of a tile sent by cells
+    // (CodeSplitTile): its text is flattened in the picture and went out
+    // with this frame, painted over the rect. Listed with a later picture,
+    // the rect is painted over the text instead, and nothing sent the text
+    // again: the tile counted as finished (a menu bar item stayed a block of
+    // its background colour for the rest of a 40 s clip). Such a tile is
+    // owed whole: its turn sends the cells and lists the rect together.
+    for (const auto& t : f.region_tiles) {
+      if (!f.text || !ledger_.MixOf(t.rect).exact) {
+        carry_video_tiles_.push_back(t);
+        continue;
+      }
+      const size_t idx = TileIndex(t);
+      ledger_.Replace(t.rect, kPxPolished, kPxVideo);  // (not shown yet, whatever it was to become)
+      ledger_.Replace(t.rect, kPxPoor, kPxVideo);
+      ledger_[idx].stale |= kStaleText;
+      ledger_[idx].quality = kRough;
+      ledger_.Owe(idx);
+    }
     std::lock_guard<std::mutex> lock(mu_);
     ++stats_.encoder_drops;
     return true;
@@ -1887,13 +1997,19 @@ std::vector<uint8_t> HostSession::MarkTaken(const Frame& f) {
   return cells;
 }
 
-// One cell of what the viewer took from `picture`: its finished or poor
-// video pixels against the screen. Close enough, they are finished. Not
-// close, they are poor while retakes bring them closer (by kRetakeGainDb)
-// and fewer than text_video_retakes were made; otherwise they are as good
-// as the encoder makes them here, and finished all the same.
+// One cell of what the viewer took from `picture`: its measured video
+// pixels against the screen. Close enough, they are finished. Not close,
+// they are poor: to be taken again while retakes change them at all and
+// fewer than text_video_retakes were made, and after that left as they are
+// (kPxLimit), which is as good as the encoder makes them here. A retake
+// codes a source that did not change, so the encoder spends on it only what
+// its rate control has to spare: after a busy scroll the cells of a photo
+// came closer over five or six retakes, 4 dB with the first and about 1 dB
+// with each of the next, until one changed nothing at all. (Up to 3.6.4 a
+// retake that gained less than 1 dB ended it, finished: a third of the
+// retakes after the first gain that much.)
 void HostSession::JudgeCell(Frame& f, const ImageView& picture, const Rect& cell) {
-  auto video = [&](uint8_t q, uint8_t taken) { return taken && (q == kPxPolished || q == kPxPoor); };
+  auto video = [&](uint8_t q, uint8_t taken) { return taken && (q == kPxPolished || q == kPxPoor || q == kPxLimit); };
   double se = 0;
   int64_t n = 0;
   for (int32_t y = cell.y; y < cell.bottom(); ++y) {
@@ -1913,9 +2029,10 @@ void HostSession::JudgeCell(Frame& f, const ImageView& picture, const Rect& cell
   const bool close = db >= options_.text_video_min_db;
   const int tries = ledger_.retakes(cell.x, cell.y);
   uint8_t& last = ledger_.measured(cell.x, cell.y);
-  const bool closer = tries == 0 || db >= last + kRetakeGainDb;
+  const uint8_t measured = TileLedger::MeasuredAs(db);
+  const bool closer = tries == 0 || measured > last;
   const bool poor = !close && closer && tries < options_.text_video_retakes;
-  last = static_cast<uint8_t>(db);
+  last = measured;
   if (tries > 0) {
     f.trace.retaken_close += close;
     f.trace.retaken_left += !close && !poor;
@@ -1924,7 +2041,7 @@ void HostSession::JudgeCell(Frame& f, const ImageView& picture, const Rect& cell
     uint8_t* q = ledger_.PixelRow(y);
     const uint8_t* tk = taken_.data() + static_cast<size_t>(y) * width_;
     for (int32_t x = cell.x; x < cell.right(); ++x) {
-      if (video(q[x], tk[x])) q[x] = poor ? kPxPoor : kPxPolished;
+      if (video(q[x], tk[x])) q[x] = poor ? kPxPoor : close ? kPxPolished : kPxLimit;
     }
   }
   if (poor) {
