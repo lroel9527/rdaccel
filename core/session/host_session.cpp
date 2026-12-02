@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <optional>
 #include <set>
 #include <tuple>
@@ -159,6 +160,7 @@ struct HostSession::Frame {
   std::vector<uint8_t> move_quality;           // per move: the worst tile it copies from
   std::vector<uint8_t> move_tainted;           // per move: copies from a stale tile
   bool any_tainted = false;
+  Rect scrolled;                               // text mode: the box a scroll (or a drag) moved in (FindScrolledBox)
 
   // What the frame sends (CodeTiles).
   std::vector<codec::SlotOp> stores, loads;      // tile cache
@@ -170,6 +172,7 @@ struct HostSession::Frame {
   bool over_lossless_budget = false;
   bool last_coarse = false;            // the last rect went out at the quick pass's colours
   bool revealing = false;              // coding the rows a move uncovered (CodeMovedTile)
+  bool uncovered = false;              // coding a tile a scroll uncovered whole (CodeWholeTile)
   std::vector<uint8_t> prev_tile;      // the previous frame's pixels of the tile being coded
   std::vector<size_t> refine_after;    // changes that went to video whole
   std::vector<uint8_t> recoded;        // per tile, text mode: coded this frame
@@ -768,6 +771,7 @@ void HostSession::DetectMotion(Frame& f) {
     }
   }
   if (f.text) KeepMovesOutOfAreas(f);
+  if (f.text) FindScrolledBox(f);
   // The pixels' quality goes where the pixels go (the moves are final here).
   ledger_.ApplyMoves(f.moves);
   // A video area's picture covers all of its tiles, changed or not.
@@ -840,6 +844,48 @@ void HostSession::KeepMovesOutOfAreas(Frame& f) {
       if (!part.empty()) f.residual[i].push_back(part);
     }
   }
+}
+
+// Text mode: the box the frame's strongest move works in, from the first
+// row or column it takes pixels from to the last it puts them in. A page
+// that scrolls further than a tile in a frame uncovers whole tiles, not
+// rows of tiles that moved: no copy touches them, and nothing else tells
+// them from a tile that renders again. A changed tile in this box that no
+// copy fills is what the scroll brought into view, at the end the page
+// comes from or from under something that stays put on it (an input box, a
+// floating button), and is coded like the rows a slower scroll uncovers
+// (CodeWholeTile). Only when the move is what happened there: of the changed
+// tiles where the box's own content lands, at least half arrived by copies
+// (a window that opens while two of its rows happen to match does not make
+// a scroll).
+void HostSession::FindScrolledBox(Frame& f) {
+  f.scrolled = {};
+  if (f.moves.empty()) return;
+  std::map<std::pair<int32_t, int32_t>, int64_t> pixels;
+  for (const auto& m : f.moves) pixels[{m.dx, m.dy}] += static_cast<int64_t>(m.dst.w) * m.dst.h;
+  const auto best = std::max_element(pixels.begin(), pixels.end(),
+                                     [](const auto& a, const auto& b) { return a.second < b.second; });
+  const auto [dx, dy] = best->first;
+  int32_t x0 = width_, y0 = height_, x1 = 0, y1 = 0;
+  for (const auto& m : f.moves) {
+    if (m.dx != dx || m.dy != dy) continue;
+    const Rect s = m.src();
+    x0 = std::min({x0, m.dst.x, s.x});
+    y0 = std::min({y0, m.dst.y, s.y});
+    x1 = std::max({x1, m.dst.right(), s.right()});
+    y1 = std::max({y1, m.dst.bottom(), s.bottom()});
+  }
+  // Where what was in the box is now.
+  const int32_t lx0 = std::max(x0, x0 + dx), ly0 = std::max(y0, y0 + dy);
+  const int32_t lx1 = std::min(x1, x1 + dx), ly1 = std::min(y1, y1 + dy);
+  size_t landed = 0, copied = 0;
+  for (size_t i = 0; i < f.changes.size(); ++i) {
+    const Rect& r = f.changes[i].rect;
+    if (r.x < lx0 || r.y < ly0 || r.right() > lx1 || r.bottom() > ly1) continue;
+    ++landed;
+    copied += f.moved[i];
+  }
+  if (copied > 0 && copied * 2 >= landed) f.scrolled = {x0, y0, x1 - x0, y1 - y0};
 }
 
 // Codes every changed tile, and every tile whose owed turn it is.
@@ -1147,7 +1193,11 @@ bool HostSession::CodeSplitTile(Frame& f, size_t i) {
 void HostSession::CodeWholeTile(Frame& f, size_t i) {
   const tile::TileChange& c = f.changes[i];
   TileState& t = ledger_[TileIndex(c)];
+  // Text mode: a tile a scroll uncovered whole (FindScrolledBox).
+  const bool uncovered = f.text && i < f.n_changed && Overlap(f.scrolled, c.rect);
+  f.uncovered = uncovered;
   const int how = CodeRect(f, c, c.rect, i < f.n_changed && f.hot[i]);
+  f.uncovered = false;
   if (how == kDeferred) {
     t.quality = kRough;
   } else if (how == kCodedVideo) {
@@ -1161,6 +1211,9 @@ void HostSession::CodeWholeTile(Frame& f, size_t i) {
     t.quality = f.last_coarse ? kRough : kExact;
     t.coarse = f.last_coarse;
     t.stale = 0;
+    // (An uncovered tile's quick pass was not a turn of the owed queue:
+    // owed, like the rows a move uncovers, for when the tile has rested.)
+    if (uncovered && f.last_coarse) ledger_.Owe(TileIndex(c));
   }
 }
 
@@ -1195,7 +1248,10 @@ int HostSession::CodeRectAs(Frame& f, const tile::TileChange& c, const Rect& r, 
   const bool in_motion = InMotion(f, idx);
   if (in_motion) {
     palette = codec::ExtractPalette(f.in.bgra, r, 1, t);
-    if (!palette && f.revealing && (r.w > r.h || r.h <= 16) && options_.text_motion_coarse > 0) {
+    // (What a move uncovers: rows and crumbs of a tile that moved, or a
+    // whole tile. Not the tall strip beside a dragged window, which is new
+    // in every frame.)
+    if (!palette && ((f.revealing && (r.w > r.h || r.h <= 16)) || f.uncovered) && options_.text_motion_coarse > 0) {
       palette = codec::ExtractReducedPalette(f.in.bgra, r, options_.text_motion_coarse, options_.lossless_max_colors, 4096, t,
                                              &f.last_coarse);
     }

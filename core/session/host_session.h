@@ -346,6 +346,7 @@ class HostSession {
   void ClassifyChanges(Frame& f);
   void DetectMotion(Frame& f);
   void KeepMovesOutOfAreas(Frame& f);
+  void FindScrolledBox(Frame& f);
   void CodeTiles(Frame& f);
   void AssemblePicture(Frame& f);
   bool EncodePicture(Frame& f, std::string* error, bool* done);

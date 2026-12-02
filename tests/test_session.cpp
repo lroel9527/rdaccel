@@ -1599,6 +1599,56 @@ TEST(Session, TextModeSendsTheRowsAScrollUncoversAtTheQuickPass) {
   EXPECT_EQ(shown.Differences(want, W, H, frames), "");
 }
 
+TEST(Session, TextModeSendsTheTilesAFastScrollUncoversAtTheQuickPass) {
+  // A page of text scrolling two and a half tiles a frame: what each frame
+  // uncovers is whole tiles, which no copy touches. Up to 3.6.3 only the
+  // rows left over in a tile that moved went at the quick pass; whole tiles
+  // went to the encoder, 60 of them a frame in a real fast scroll, which at
+  // data saver's fixed rate came out as blocks (and dropped pictures) that
+  // the next copies carried along. They go like the rows: losslessly at the
+  // quick pass's colours, with no picture, exact once the page has rested.
+  constexpr int W = 512, H = 448, kFps = 30, kStep = 160, kSteps = 12;
+  auto [host_end, viewer_end] = transport::MakeLocalPipe();
+  auto enc = std::make_unique<FakeEncoder>();
+  size_t pictures = 0;
+  enc->pictures = &pictures;
+  session::HostSession host(host_end.get(), std::move(enc), W, H,
+                            {.text_mode = true, .context_tiles = true, .fps = kFps, .bitrate_bps = 20'000'000});
+  session::ViewerSession viewer(nullptr, std::make_unique<FakeDecoder>());
+  Shown shown;
+  shown.Attach(viewer);
+  viewer.Attach(viewer_end.get());
+  std::vector<uint8_t> page(static_cast<size_t>(W) * (H + kStep * kSteps) * 4, 250);
+  uint32_t seed = 29;
+  for (int y = 4; y + 12 <= H + kStep * kSteps; y += 16) FillText(page, W, {8, y, W - 16, 10}, seed, 6);
+  uint64_t t = 1'000'000;
+  auto show = [&](int offset, uint64_t dt) {
+    t += dt;
+    host.OnFrame({{page.data() + static_cast<size_t>(offset) * W * 4, W, H, W * 4}, {}, t});
+  };
+  show(0, 0);
+  show(kStep, 500'000);  // not yet known to be motion: exact
+  const auto first = host.stats();
+  const size_t pictures_first = pictures;
+  const Rect uncovered{0, H - 128, W, 128};  // the two rows of tiles no copy reaches
+  for (int i = 2; i <= kSteps; ++i) {
+    show(i * kStep, 1'000'000 / kFps);
+    EXPECT_EQ(host.ShownQuality(uncovered), 2) << "step " << i;  // not exact yet
+  }
+  EXPECT_GT(host.stats().moved_tiles, first.moved_tiles);
+  EXPECT_EQ(pictures, pictures_first);  // nothing went to the encoder
+  EXPECT_TRUE(host.work_pending());
+  show(kStep * kSteps, 100'000);  // it stops: exact
+  EXPECT_EQ(host.ShownQuality({0, 0, W, H}), 0);
+  EXPECT_EQ(pictures, pictures_first);
+  std::vector<uint8_t> want(page.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(kStep * kSteps) * W * 4),
+                            page.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(kStep * kSteps + H) * W * 4));
+  for (size_t i = 3; i < want.size(); i += 4) want[i] = 255;
+  const uint64_t frames = host.stats().frames_encoded;
+  PipeStopper stop{host_end, viewer_end};
+  EXPECT_EQ(shown.Differences(want, W, H, frames), "");
+}
+
 TEST(Session, TextModeDoesNotCarryRowsOfADroppedPictureAlongAScroll) {
   // While a page scrolls, the rows each step uncovers come only in that
   // frame's picture, and copies carry them on after. When the encoder drops
@@ -1611,8 +1661,11 @@ TEST(Session, TextModeDoesNotCarryRowsOfADroppedPictureAlongAScroll) {
   auto [host_end, viewer_end] = transport::MakeLocalPipe();
   auto enc = std::make_unique<FakeEncoder>();
   FakeEncoder* raw = enc.get();
+  // (Without the quick pass, as for rows it refuses, a picture in a page:
+  // with it nothing of this page reaches the encoder.)
   session::HostSession host(host_end.get(), std::move(enc), W, H,
-                            {.text_mode = true, .context_tiles = true, .fps = kFps, .bitrate_bps = 20'000'000});
+                            {.text_mode = true, .text_motion_coarse = 0, .context_tiles = true, .fps = kFps,
+                             .bitrate_bps = 20'000'000});
   session::ViewerSession viewer(nullptr, std::make_unique<FakeDecoder>());
   Shown shown;
   shown.Attach(viewer);
