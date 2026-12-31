@@ -458,6 +458,7 @@ class HostSession {
   bool InArea(size_t idx) const;
   // A copied rect is as good as the worst tile it was copied from.
   uint8_t QualityUnder(const Rect& r) const;
+  bool MovedInTainted(const Frame& f, const Rect& tile_rect, uint8_t stale = 0xff) const;
   // Encodes the video areas that need it into `out`; false = a region
   // encoder failed (the areas are then dropped and a keyframe is scheduled).
   bool EncodeRegions(const capture::CapturedFrame& frame, const std::vector<bool>& dirty,

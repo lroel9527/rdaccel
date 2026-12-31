@@ -159,9 +159,9 @@ struct HostSession::Frame {
   std::vector<std::vector<Rect>> residual;     // per change: the parts the moves leave to code
   std::vector<uint8_t> unmoved;                // per tile: its moves dropped (text mode)
   std::vector<uint8_t> move_quality;           // per move: the worst tile it copies from
-  std::vector<uint8_t> move_tainted;           // per move: copies from a stale tile
-  bool any_tainted = false;
+  std::vector<uint8_t> stale_before;           // text mode, per tile: TileState::stale as the moves find it (empty: none)
   Rect scrolled;                               // text mode: the box a scroll (or a drag) moved in (FindScrolledBox)
+  Rect uncovered_rows{};               // of it, the rows an up or down scroll brought into view (FindScrolledBox)
 
   // What the frame sends (CodeTiles).
   std::vector<codec::SlotOp> stores, loads;      // tile cache
@@ -192,20 +192,13 @@ struct HostSession::Frame {
   uint64_t t0 = 0, t1 = 0, t2 = 0;  // stage times, for the statistics
 
   // What the moves copy into `tile_rect`: as good as the worst tile they
-  // come from, and whether any comes from a stale one.
+  // come from.
   uint8_t MovedInQuality(const Rect& tile_rect) const {
     uint8_t q = kExact;
     for (size_t k = 0; k < moves.size(); ++k) {
       if (Overlap(moves[k].dst, tile_rect)) q = std::min(q, move_quality[k]);
     }
     return q;
-  }
-  bool MovedInTainted(const Rect& tile_rect, uint8_t stale = 0xff) const {
-    if (!any_tainted) return false;
-    for (size_t k = 0; k < moves.size(); ++k) {
-      if ((move_tainted[k] & stale) && Overlap(moves[k].dst, tile_rect)) return true;
-    }
-    return false;
   }
 };
 
@@ -787,20 +780,36 @@ void HostSession::DetectMotion(Frame& f) {
   // A video area's picture covers all of its tiles, changed or not.
   for (const auto& reg : regions_.regions()) ledger_.SetPixels(reg.rect, kPxVideo);
   for (const auto& m : f.moves) f.move_quality.push_back(QualityUnder(m.src()));
-  // Whether a moved rect copies from a tile the viewer has older content
-  // for: what it fills is then owed as well.
-  f.move_tainted.assign(f.moves.size(), 0);
-  if (f.text) {
-    for (size_t k = 0; k < f.moves.size(); ++k) {
-      const Rect r = f.moves[k].src();
-      for (int32_t row = r.y / kTileSize; row <= (r.bottom() - 1) / kTileSize; ++row) {
-        for (int32_t col = r.x / kTileSize; col <= (r.right() - 1) / kTileSize; ++col) {
-          f.move_tainted[k] |= ledger_[static_cast<size_t>(row) * differ_.cols() + col].stale;
-        }
-      }
-      f.any_tainted |= f.move_tainted[k] != 0;
+  // Which tiles the viewer has older content for, before this frame is coded
+  // (MovedInTainted): what a move copies out of one is then owed as well.
+  if (f.text && !f.moves.empty()) {
+    for (size_t idx = 0; idx < f.n_tiles; ++idx) {
+      if (!ledger_[idx].stale) continue;
+      if (f.stale_before.empty()) f.stale_before.assign(f.n_tiles, 0);
+      f.stale_before[idx] = ledger_[idx].stale;
     }
   }
+}
+
+// Whether any of what the moves copy into `tile_rect` comes out of a tile the
+// viewer had older content for (`stale`: for which reasons). Looked up under
+// the very pixels that land there. Up to 3.8 it was asked of the whole move,
+// and a scroll is one move of the page: one tile whose picture the encoder
+// dropped, and all of the page's text went to video in the next frame and
+// stayed smeared until the scroll stopped.
+bool HostSession::MovedInTainted(const Frame& f, const Rect& tile_rect, uint8_t stale) const {
+  if (f.stale_before.empty()) return false;
+  for (const auto& m : f.moves) {
+    if (!Overlap(m.dst, tile_rect)) continue;
+    const int32_t x0 = std::max(m.dst.x, tile_rect.x) - m.dx, x1 = std::min(m.dst.right(), tile_rect.right()) - m.dx;
+    const int32_t y0 = std::max(m.dst.y, tile_rect.y) - m.dy, y1 = std::min(m.dst.bottom(), tile_rect.bottom()) - m.dy;
+    for (int32_t row = y0 / kTileSize; row <= (y1 - 1) / kTileSize; ++row) {
+      for (int32_t col = x0 / kTileSize; col <= (x1 - 1) / kTileSize; ++col) {
+        if (f.stale_before[static_cast<size_t>(row) * differ_.cols() + col] & stale) return true;
+      }
+    }
+  }
+  return false;
 }
 
 // Text mode: nothing is copied out of a video area. What the viewer shows
@@ -870,6 +879,7 @@ void HostSession::KeepMovesOutOfAreas(Frame& f) {
 // a scroll).
 void HostSession::FindScrolledBox(Frame& f) {
   f.scrolled = {};
+  f.uncovered_rows = {};
   if (f.moves.empty()) return;
   std::map<std::pair<int32_t, int32_t>, int64_t> pixels;
   for (const auto& m : f.moves) pixels[{m.dx, m.dy}] += static_cast<int64_t>(m.dst.w) * m.dst.h;
@@ -895,7 +905,9 @@ void HostSession::FindScrolledBox(Frame& f) {
     ++landed;
     copied += f.moved[i];
   }
-  if (copied > 0 && copied * 2 >= landed) f.scrolled = {x0, y0, x1 - x0, y1 - y0};
+  if (copied == 0 || copied * 2 < landed) return;
+  f.scrolled = {x0, y0, x1 - x0, y1 - y0};
+  if (dx == 0) f.uncovered_rows = {x0, dy < 0 ? y1 + dy : y0, x1 - x0, std::abs(dy)};
 }
 
 // Codes every changed tile, and every tile whose owed turn it is.
@@ -984,7 +996,7 @@ void HostSession::CodeMovedTile(Frame& f, size_t i, bool was_stale) {
   TileState& t = ledger_[idx];
   ++f.moved_tiles;
   uint8_t q = f.MovedInQuality(c.rect);
-  const bool tainted = was_stale || f.MovedInTainted(c.rect);
+  const bool tainted = was_stale || MovedInTainted(f, c.rect);
   if (tainted) {
     // The copies go (see kStalePlaceholder); the tile is owed whole.
     t.stale |= kStaleText;
@@ -1011,8 +1023,11 @@ void HostSession::CodeMovedTile(Frame& f, size_t i, bool was_stale) {
   // goes with this picture. (Up to 3.5.2 owed tiles were sent at once and
   // the next frame repaired it losslessly. 3.6.0 at 500 kbps: the encoder
   // dropped 860 of a real scroll's 1040 pictures, and rows from earlier
-  // positions on the page were shown while it moved.)
-  if (f.text && f.MovedInTainted(c.rect, kStaleVideo)) to_code = {c.rect};
+  // positions on the page were shown while it moved.) In a scroll it is coded
+  // like a tile the scroll uncovers: text at the quick pass's colours, not as
+  // video, which would go up the page with the copies.
+  const bool again = f.text && MovedInTainted(f, c.rect, kStaleVideo);
+  if (again) to_code = {c.rect};
   // (Text mode only: without it the merged rect goes to video more often,
   // and normal mode's picture is not made softer for traffic.)
   if (f.text && f.hot[i] && to_code.size() > kMaxResidualParts) {
@@ -1027,14 +1042,26 @@ void HostSession::CodeMovedTile(Frame& f, size_t i, bool was_stale) {
     min_share = 0.5;  // the cache only if it covers most of it (else crumbs again)
   }
   f.revealing = true;
+  f.uncovered = again && Overlap(f.scrolled, c.rect);
+  bool coarse = false;
   for (const Rect& r : to_code) {
     for (const Rect& part : PaintFromSlot(f, c, r, min_share, q)) {
       // (At the quick pass's colours it is lossless but not the tile's own,
       // and what copies take from it later must be owed as well.)
-      if (CodeRect(f, c, part, f.hot[i]) || f.last_coarse) q = kRough;
+      const int how = CodeRect(f, c, part, f.hot[i]);
+      if (how != kCodedLossless || f.last_coarse) q = kRough;
+      coarse |= how == kCodedLossless && f.last_coarse;
     }
   }
   f.revealing = false;
+  f.uncovered = false;
+  if (again) {
+    // All of the tile went with this frame: nothing older is shown in it,
+    // and what the next move takes out of it is as it should be. (If this
+    // picture is dropped as well, EncodePicture marks it again.)
+    t.stale = 0;
+    t.coarse = coarse;
+  }
   // Text mode: what was copied from video quality may be text that went as
   // video while it moved; it is owed exactly like the tile it came from
   // (which is not where it was any more). Whether it was, is looked up
@@ -1440,7 +1467,13 @@ int HostSession::CodeRectAs(Frame& f, const tile::TileChange& c, const Rect& r, 
     // (What a move uncovers: rows and crumbs of a tile that moved, or a
     // whole tile. Not the tall strip beside a dragged window, which is new
     // in every frame.)
-    if (!palette && ((f.revealing && (r.w > r.h || r.h <= 16)) || f.uncovered) && options_.text_motion_coarse > 0) {
+    // Of the rows a scroll uncovers every piece, however narrow: a page that
+    // moves by more than 16 pixels a frame leaves some that are taller than
+    // wide, and as video they smeared the text and went up the page so.
+    const bool of_scroll = r.y >= f.uncovered_rows.y && r.bottom() <= f.uncovered_rows.bottom() &&
+                           r.x >= f.uncovered_rows.x && r.right() <= f.uncovered_rows.right();
+    if (!palette && ((f.revealing && (r.w > r.h || r.h <= 16 || of_scroll)) || f.uncovered) &&
+        options_.text_motion_coarse > 0) {
       palette = codec::ExtractReducedPalette(f.in.bgra, r, options_.text_motion_coarse, options_.lossless_max_colors, 4096, t,
                                              &f.last_coarse);
     }

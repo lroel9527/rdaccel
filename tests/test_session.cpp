@@ -1600,6 +1600,45 @@ TEST(Session, TextModeSendsTheRowsAScrollUncoversAtTheQuickPass) {
   EXPECT_EQ(shown.Differences(want, W, H, frames), "");
 }
 
+TEST(Session, TextModeSendsNarrowPiecesOfTheRowsAScrollUncoversLikeTheRest) {
+  // Short words with gaps between them, moving by more than 16 pixels a
+  // frame, as a trackpad scrolls a page: the gaps match anything, so what is
+  // left to code of the rows a step uncovers are pieces taller than wide. Up
+  // to 3.8 those went as video, and the smeared words went up the page with
+  // the copies until it stood still.
+  constexpr int W = 512, H = 448, kFps = 60, kStep = 24, kSteps = 20;
+  for (const int direction : {1, -1}) {
+    SCOPED_TRACE(direction > 0 ? "down the page" : "back up");
+    FakeEncoder* enc = new FakeEncoder();
+    size_t pictures = 0;
+    enc->pictures = &pictures;
+    auto [host_end, viewer_end] = transport::MakeLocalPipe();
+    session::HostSession host(host_end.get(), std::unique_ptr<FakeEncoder>(enc), W, H,
+                              {.text_mode = true, .context_tiles = true, .fps = kFps, .bitrate_bps = 20'000'000});
+    std::vector<uint8_t> page(static_cast<size_t>(W) * (H + kStep * kSteps) * 4, 250);
+    uint32_t seed = 23;
+    for (int y = 4; y + 12 <= H + kStep * kSteps; y += 13) {
+      for (int x = 8; x + 12 <= W; x += 40) FillText(page, W, {x, y, 12, 10}, seed, 6);
+    }
+    uint64_t t = 1'000'000;
+    auto show = [&](int step, uint64_t dt) {
+      t += dt;
+      const int offset = (direction > 0 ? step : kSteps - step) * kStep;
+      host.OnFrame({{page.data() + static_cast<size_t>(offset) * W * 4, W, H, W * 4}, {}, t});
+    };
+    show(0, 0);
+    show(1, 500'000);
+    const size_t before = pictures;
+    for (int i = 2; i <= kSteps; ++i) show(i, 1'000'000 / kFps);
+    EXPECT_EQ(pictures, before);
+    EXPECT_GT(host.stats().moved_tiles, 0u);
+    show(kSteps, 100'000);
+    EXPECT_EQ(host.ShownQuality({0, 0, W, H}), 0);  // at rest: exact
+    EXPECT_EQ(pictures, before);
+    PipeStopper stop{host_end, viewer_end};
+  }
+}
+
 TEST(Session, TextModeSendsTheTilesAFastScrollUncoversAtTheQuickPass) {
   // A page of text scrolling two and a half tiles a frame: what each frame
   // uncovers is whole tiles, which no copy touches. Up to 3.6.3 only the
@@ -1698,6 +1737,67 @@ TEST(Session, TextModeDoesNotCarryRowsOfADroppedPictureAlongAScroll) {
   const uint64_t frames = host.stats().frames_encoded;
   PipeStopper stop{host_end, viewer_end};
   EXPECT_EQ(shown.Differences(want(kStep * kSteps), W, H, frames), "");
+}
+
+TEST(Session, TextModeSendsAgainOnlyWhatADroppedPictureLeftBehind) {
+  // A page of text with a photo in it scrolls. The photo's rows go as video,
+  // and the encoder drops one of those pictures. The whole page moves by one
+  // copy, and that copy also takes from the photo's tiles: up to 3.8 every
+  // tile it filled was then coded again, all of the page's text as video,
+  // which went up the page smeared until the scroll stopped. Only what comes
+  // out of the photo's tiles is sent again: two tiles of the 56.
+  constexpr int W = 512, H = 448, kFps = 60, kStep = 24, kSteps = 24;
+  for (const int direction : {1, -1}) {
+    SCOPED_TRACE(direction > 0 ? "down the page" : "back up");
+    auto [host_end, viewer_end] = transport::MakeLocalPipe();
+    FakeEncoder* enc = new FakeEncoder();
+    int most = 0;  // rects coded in one frame
+    session::HostOptions options{.text_mode = true, .context_tiles = true, .fps = kFps, .bitrate_bps = 20'000'000};
+    options.trace = [&](const session::FrameTrace& trace) { most = std::max(most, trace.video_rects + trace.lossless_rects); };
+    session::HostSession host(host_end.get(), std::unique_ptr<FakeEncoder>(enc), W, H, options);
+    session::ViewerSession viewer(nullptr, std::make_unique<FakeDecoder>());
+    Shown shown;
+    shown.Attach(viewer);
+    viewer.Attach(viewer_end.get());
+    constexpr int kPageH = H + kStep * kSteps;
+    std::vector<uint8_t> page(static_cast<size_t>(W) * kPageH * 4, 250);
+    uint32_t seed = 29;
+    for (int y = 4; y + 12 <= kPageH; y += 16) FillText(page, W, {8, y, W - 16, 10}, seed, 6);
+    FillNoise(page, W, {192, 64, 64, kPageH - 128}, seed);  // the photo: a column, so every step uncovers some of it
+    for (size_t i = 3; i < page.size(); i += 4) page[i] = 255;
+    uint64_t t = 1'000'000;
+    auto show = [&](int step, uint64_t dt) {
+      t += dt;
+      const int offset = (direction > 0 ? step : kSteps - step) * kStep;
+      host.OnFrame({{page.data() + static_cast<size_t>(offset) * W * 4, W, H, W * 4}, {}, t});
+    };
+    show(0, 0);
+    for (int k = 0; k < 20 && host.work_pending(); ++k) show(0, 100'000);
+    most = 0;
+    for (int i = 1; i <= 8; ++i) show(i, 1'000'000 / kFps);
+    constexpr int kFew = 28;  // the rows a step uncovers, over one or two rows of tiles; all of the page is 56
+    EXPECT_GT(most, 0);
+    EXPECT_LT(most, kFew);
+    enc->drop_next = true;
+    show(9, 1'000'000 / kFps);
+    ASSERT_EQ(host.stats().encoder_drops, 1u);
+    most = 0;
+    for (int i = 10; i <= kSteps; ++i) {
+      show(i, 1'000'000 / kFps);
+      EXPECT_LT(most, kFew) << "step " << i;
+      most = 0;
+    }
+    EXPECT_GT(host.stats().moved_tiles, 0u);
+    for (int k = 0; k < 20 && host.work_pending(); ++k) show(kSteps, 100'000);
+    EXPECT_FALSE(host.work_pending());
+    EXPECT_EQ(host.ShownQuality({0, 0, 192, H}), 0);  // the text is exact at rest
+    const size_t offset = static_cast<size_t>((direction > 0 ? kSteps : 0) * kStep) * W * 4;
+    const std::vector<uint8_t> want(page.begin() + static_cast<ptrdiff_t>(offset),
+                                    page.begin() + static_cast<ptrdiff_t>(offset + static_cast<size_t>(W) * H * 4));
+    const uint64_t frames = host.stats().frames_encoded;
+    PipeStopper stop{host_end, viewer_end};
+    EXPECT_EQ(shown.Stale(want, W, H, frames), 0u);  // nothing from an earlier position
+  }
 }
 
 TEST(Session, TextModeSendsWhatMovedOnlyOnceItHasRested) {
