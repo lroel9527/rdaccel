@@ -8,6 +8,7 @@
 次版本：语音从接收端传到 host。C ABI 只加不改，新旧版本互通；两边都是 3.11 才有语音，画面和声音不受影响。
 
 - **编解码**用 macOS 自带的 Opus（AudioToolbox），48 kHz 单声道、20 ms 一帧、32 kbps。没有再用一次库里的 libopus：两头都是 Mac，系统自己的更准（频谱误差 1.47 dB，libopus 1.53），延迟也小 2.5 ms。两者互通，测试里用 libopus 解一遍。
+- Viewer 知道 Host 收不收语音，靠的是 Host 的 Welcome。Host 如果在 Viewer 连上之前就有画面，会先发一条 Hello（画面多大），Viewer 以前只认先到的那条的能力。现在 Host 先发 Welcome，Viewer 也不管先后都以 Welcome 为准（`Link.TheWelcomeCountsWhateverCameBeforeIt`、`Link.TheWelcomeGoesOutFirst`）。
 - **传输**和声音共用包格式、数据报、加密和抖动缓冲。`rda_viewer_config.voice`、`rda_host_config.voice`、`rda_viewer_submit_voice`、`rda_viewer_end_voice`、`rda_viewer_set_voice_bitrate`、`rda_host_read_voice`，统计里加 `voice_*`。模拟网络单程 20 ms、抖动 8 ms 时，说出来到 host 读到约 62 ms；丢 3% 时副本把没有连着丢的都补上。
 - **麦克风**是可选模块（`rda_microphone_*`）：只在应用打开到关闭之间开着。先直接收音，零点几秒就有；系统的消除回声要几秒才准备好，好了自动换过去，不断也不重复；它不能用就一直直接收音。
 - `RDACCEL_AUDIO_NULL_INPUT=1`：麦克风模块不打开任何设备，给算出来的信号。CTest 一律设上。

@@ -1158,7 +1158,9 @@ struct VoicePair {
   rda_host* host = nullptr;
   rda_viewer* viewer = nullptr;
   std::atomic<int> host_state{-1}, viewer_state{-1};
-  explicit VoicePair(int host_voice = 1, int viewer_voice = 1, uint32_t viewer_struct_size = sizeof(rda_viewer_config)) {
+  // picture: the host has one before the viewer comes, as on a real network,
+  // where connecting takes longer than the first capture.
+  explicit VoicePair(int host_voice = 1, int viewer_voice = 1, uint32_t viewer_struct_size = sizeof(rda_viewer_config), bool picture = true) {
     const std::vector<uint8_t> key(32, 7);
     rda_network_conditions c;
     rda_network_conditions_default(&c);
@@ -1173,6 +1175,11 @@ struct VoicePair {
     hc.encryption_key = key.data();
     hc.on_state = [](void* u, rda_state st, rda_status) { static_cast<VoicePair*>(u)->host_state = st; };
     EXPECT_EQ(rda_host_create(h, &hc, &host), RDA_OK) << rda_last_error();
+    if (picture) {
+      const std::vector<uint8_t> px(320 * 200 * 4, 0x80);
+      const rda_image img{px.data(), 320, 200, 320 * 4};
+      EXPECT_EQ(rda_host_submit_frame(host, &img, rda_now_us(), nullptr, 0), RDA_OK) << rda_last_error();
+    }
     rda_viewer_config vc;
     rda_viewer_config_default(&vc);
     EXPECT_EQ(vc.voice, 0);

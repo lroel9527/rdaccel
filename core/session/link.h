@@ -114,7 +114,8 @@ class Link {
 
  private:
   void Timer();
-  void SetState(LinkState s, LinkError e);
+  // first: goes out before the application hears of the new state.
+  void SetState(LinkState s, LinkError e, const proto::Message* first = nullptr);
   void Fail(LinkError e, proto::GoodbyeReason why);
   void HandleControl(proto::Message&& m);
   bool SendControl(const proto::Message& m);

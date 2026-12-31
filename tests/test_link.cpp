@@ -85,6 +85,15 @@ struct RawPeer {
     }
     return std::nullopt;
   }
+  // How many messages came before the first T; -1: none came.
+  template <class T>
+  int IndexOf() {
+    std::lock_guard<std::mutex> lock(mu);
+    for (size_t i = 0; i < control.size(); ++i) {
+      if (std::holds_alternative<T>(control[i])) return static_cast<int>(i);
+    }
+    return -1;
+  }
 };
 
 // A host and a viewer Link on the two ends of a pipe.
@@ -243,6 +252,63 @@ TEST(Link, BothSidesLearnThePeersCapabilities) {
   ASSERT_TRUE(WaitUntil([&] { return p.host->state() == LinkState::kConnected; }));
   EXPECT_EQ(p.viewer->peer_caps(), proto::kCapsAll);
   EXPECT_EQ(p.host->peer_caps(), proto::kCapsAll);
+}
+
+// What a host can do is in its Welcome. Its Hello, which says how large the
+// picture is, may come first: hosts up to 3.11.0's first builds sent it so
+// whenever they had a picture before the viewer came, which on a real network
+// is always.
+TEST(Link, TheWelcomeCountsWhateverCameBeforeIt) {
+  auto [a, b] = CreateLocalPipe();
+  RawPeer host(std::move(a));
+  Events ev;
+  Link viewer(Link::Role::kViewer, b.get(), {}, ev.Handlers());
+  b->SetReceiver([&](Channel ch, std::span<const uint8_t> bytes) { viewer.OnReceive(ch, bytes); });
+  viewer.Start();
+  proto::Hello h;
+  h.width = 1408;
+  h.height = 880;
+  host.Send(h);
+  ASSERT_TRUE(WaitUntil([&] { return viewer.state() == LinkState::kConnected; }));
+  proto::Welcome w;
+  w.caps |= proto::kCapVoice;
+  host.Send(w);
+  EXPECT_TRUE(WaitUntil([&] { return viewer.peer_caps() == (proto::kCapsAll | proto::kCapVoice); }));
+  host.Send(h);  // another size: says nothing about what the host can do
+  host.Send(proto::Ping{1});
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  EXPECT_EQ(viewer.peer_caps(), proto::kCapsAll | proto::kCapVoice);
+  viewer.Shutdown();
+  b.reset();
+}
+
+// ... and it is the first a viewer hears, before anything the host sends
+// because one has come.
+TEST(Link, TheWelcomeGoesOutFirst) {
+  auto [a, b] = CreateLocalPipe();
+  RawPeer viewer(std::move(b));
+  Link::Handlers h;
+  bool accepts = false;
+  Link* link = nullptr;
+  h.on_state = [&, t = a.get()](LinkState s, LinkError) {
+    if (s != LinkState::kConnected) return;
+    accepts = link->state() == LinkState::kConnected;  // what the viewer answers will be taken
+    proto::Hello size;
+    size.width = 1408;
+    size.height = 880;
+    t->Send(Channel::kControl, proto::Encode(size));
+  };
+  Link host(Link::Role::kHost, a.get(), {}, std::move(h));
+  link = &host;
+  a->SetReceiver([&](Channel ch, std::span<const uint8_t> bytes) { host.OnReceive(ch, bytes); });
+  host.Start();
+  viewer.Send(proto::ViewerHello{});
+  ASSERT_TRUE(WaitUntil([&] { return viewer.Find<proto::Hello>().has_value(); }));
+  EXPECT_TRUE(accepts);
+  EXPECT_EQ(viewer.IndexOf<proto::Welcome>(), 0);
+  EXPECT_EQ(viewer.IndexOf<proto::Hello>(), 1);
+  host.Shutdown();
+  a.reset();
 }
 
 TEST(Link, OlderHostHasFewerCapabilities) {

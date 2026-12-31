@@ -67,7 +67,7 @@ LinkError Link::error() const {
   return error_;
 }
 
-void Link::SetState(LinkState s, LinkError e) {
+void Link::SetState(LinkState s, LinkError e, const proto::Message* first) {
   // cb_mu_ keeps callbacks in transition order; it is recursive so a handler
   // may call back into the link (SendMessage, Close) on the same thread.
   std::lock_guard<std::recursive_mutex> cb(cb_mu_);
@@ -83,6 +83,7 @@ void Link::SetState(LinkState s, LinkError e) {
   } else if (s == LinkState::kConnected) {
     log::Info(std::string(role_ == Role::kHost ? "host" : "viewer") + " connected");
   }
+  if (first) SendControl(*first);
   if (h_.on_state && !quiet_) h_.on_state(s, e);
 }
 
@@ -162,11 +163,19 @@ void Link::OnReceive(transport::Channel ch, std::span<const uint8_t> bytes) {
 }
 
 void Link::HandleControl(proto::Message&& m) {
-  // Viewer: the host's Welcome (or, from a version 3 host, its Hello).
+  // Viewer: the host's Welcome, or its Hello, which says how large the
+  // picture is (from a version 3 host there is no other).
   const proto::Welcome* welcome = std::get_if<proto::Welcome>(&m);
   const proto::Hello* hello = std::get_if<proto::Hello>(&m);
   if (welcome || hello) {
-    if (role_ != Role::kViewer || state_.load() != LinkState::kConnecting) return;
+    if (role_ != Role::kViewer) return;
+    if (state_.load() == LinkState::kConnected) {
+      // The Hello was here first (hosts before 3.11.0 send it so when they
+      // have a picture already): what the host can do is in the Welcome.
+      if (welcome) peer_caps_ = welcome->caps;
+      return;
+    }
+    if (state_.load() != LinkState::kConnecting) return;
     const uint32_t version = welcome ? welcome->version : hello->version;
     const uint32_t min_version = welcome ? welcome->min_version : hello->min_version;
     if (version < proto::kMinHostVersion || min_version > proto::kProtocolVersion) {
@@ -193,14 +202,15 @@ void Link::HandleControl(proto::Message&& m) {
       return;
     }
     peer_caps_ = vh->caps;
-    // Connected before the Welcome goes out, so whatever the viewer sends
-    // once it has the Welcome is accepted.
-    SetState(LinkState::kConnected, LinkError::kNone);
     proto::Welcome welcome;
     if (!transport_->CarriesBulk()) welcome.caps &= ~proto::kCapBulk;
     if (audio_ && transport_->CarriesDatagrams()) welcome.caps |= proto::kCapAudio;
     if (voice_ && transport_->CarriesDatagrams()) welcome.caps |= proto::kCapVoice;
-    SendControl(welcome);
+    // Connected before the Welcome goes out, so whatever the viewer sends
+    // once it has the Welcome is accepted; and the Welcome before what the
+    // host sends once it knows of the viewer (the Hello).
+    const proto::Message first = welcome;
+    SetState(LinkState::kConnected, LinkError::kNone, &first);
     return;
   }
   if (std::holds_alternative<proto::Ping>(m)) return;
