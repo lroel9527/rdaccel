@@ -153,6 +153,10 @@ struct HostOptions {
   // once they stop changing (splitting them at once cost a tenth more
   // traffic with a candidate window open, for text that changes again).
   bool split_hot = false;
+  // Text mode: of a tile that changes in a few cells (typing, a caret, a
+  // label that shimmers), or is owed for a few, only those are sent, where
+  // the viewer has the rest for good. Off: the whole tile, as up to 3.6.5.
+  bool missing_cells = true;
   // Text mode's first aim is little traffic with sharp text; what is not
   // text does not have to look as in the normal mode. So what the encoder
   // codes in text mode is not refined (refine_frames) or polished
@@ -398,15 +402,19 @@ class HostSession {
   void CodeMovedTile(Frame& f, size_t i, bool was_stale);
   bool LoadFromCache(Frame& f, size_t i);
   bool CodeFromSlot(Frame& f, size_t i, bool was_stale);
-  bool CodeSplitTile(Frame& f, size_t i);
+  std::vector<Rect> MissingCells(const Frame& f, size_t i) const;
+  bool CodeByCells(Frame& f, size_t i, const std::vector<Rect>& parts);
   void CodeWholeTile(Frame& f, size_t i);
   std::vector<Rect> ChangedCells(const Frame& f, const tile::TileChange& c) const;
   // Codes `r` (all or part of tile `c`) losslessly if it has few colours,
   // else through the video encoder (see the definition). CodeRect also keeps
   // the pixels' quality up to date with what `r` is now.
   enum : int { kCodedLossless = 0, kCodedVideo = 1, kDeferred = 2 };
-  int CodeRectAs(Frame& f, const tile::TileChange& c, const Rect& r, bool is_hot);
-  int CodeRect(Frame& f, const tile::TileChange& c, const Rect& r, bool is_hot);
+  // `smooth_levels`, text mode: how far a smooth pixel may be off in reduced
+  // colours (codec::ExtractReducedPalette); kAsIs: colours not reduced.
+  static constexpr int kAsIs = 0;
+  int CodeRectAs(Frame& f, const tile::TileChange& c, const Rect& r, bool is_hot, int smooth_levels);
+  int CodeRect(Frame& f, const tile::TileChange& c, const Rect& r, bool is_hot, int smooth_levels = 1);
   bool InMotion(const Frame& f, size_t idx) const;
   // Paints the parts of `r` (inside tile `c`) that equal what the tile's
   // last stored slot holds from that slot; returns the parts still to code.
@@ -493,6 +501,15 @@ class HostSession {
   // showed the screen cut into pieces of different ages for as long as it
   // moved. A few such tiles (typing, a caret, a clock) stay exact.
   static constexpr size_t kTextMaxHotTiles = 8;
+
+  // Text on a background that is not quite one colour (a menu bar, a
+  // toolbar): its smooth pixels may be this many levels off in reduced
+  // colours. On three real clips they came out 0.8 levels off on average, 3
+  // at most for 99% of them; as video, 5 to 6 and 16 to 24.
+  static constexpr int kTextSmooth = 3;
+  // The rects of one tile the viewer takes from a picture, at most (see
+  // CoarsenVideoParts).
+  static constexpr size_t kMaxPartsPerTile = 4;
 
   // Text may use all of the bitrate: the allowance is on video, and what
   // the path cannot take is held back by the rate control's queue limit.

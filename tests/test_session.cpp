@@ -2003,16 +2003,31 @@ TEST(Session, TextModeCodesAgainWhatScrolledBeforeItWasPolished) {
   EXPECT_LE(recoded, 6u + W / 64);
   EXPECT_GT(after.lossless_tiles, moved.lossless_tiles);
   EXPECT_LE(after.lossless_tiles - moved.lossless_tiles, 4 * recoded);
-  // (The fake decoder paints nothing at this width: the photo stays black.)
-  std::vector<uint8_t> want(page.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(kStep * kSteps) * W * 4),
-                            page.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(kStep * kSteps + H) * W * 4));
-  for (int y = 128 - kStep * kSteps; y < 256 - kStep * kSteps; ++y) {
-    std::memset(&want[(static_cast<size_t>(y) * W + 320) * 4], 0, 128 * 4);
-  }
-  for (size_t i = 3; i < want.size(); i += 4) want[i] = 255;
+  // (The fake decoder paints nothing at this width: the photo stays black,
+  // but for its last rows, 192 to 195, where they share a cell with text.)
+  const std::vector<uint8_t> want(page.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(kStep * kSteps) * W * 4),
+                                  page.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(kStep * kSteps + H) * W * 4));
   const uint64_t frames = after.frames_encoded;
   PipeStopper stop{host_end, viewer_end};
-  EXPECT_EQ(shown.Differences(want, W, H, frames), "");
+  std::unique_lock<std::mutex> lock(shown.mu);
+  ASSERT_TRUE(shown.cv.wait_for(lock, std::chrono::seconds(10), [&] { return shown.last_id >= frames; }));
+  for (int cy = 0; cy < H; cy += 16) {
+    for (int cx = 0; cx < W; cx += 16) {
+      const bool photo = cx >= 320 && cx < 448 && cy + 16 > 128 - kStep * kSteps && cy < 192;
+      if (photo) continue;
+      // Text on the page's own background: its pixels. Beside the photo, in
+      // colours of its own: within 40 dB.
+      const bool beside = cx >= 320 && cx < 448 && cy == 192;
+      int64_t sum = 0;
+      for (int y = cy + (beside ? 4 : 0); y < cy + 16; ++y) {
+        for (int x = cx; x < cx + 16; ++x) {
+          const size_t i = (static_cast<size_t>(y) * W + x) * 4;
+          for (int c = 0; c < 3; ++c) sum += (want[i + c] - shown.px[i + c]) * (want[i + c] - shown.px[i + c]);
+        }
+      }
+      EXPECT_LE(sum, beside ? 256 * 20 : 0) << "cell " << cx << "," << cy;
+    }
+  }
 }
 
 namespace {
@@ -2468,12 +2483,107 @@ TEST(Session, TextModeSplitChangesNothingForTextAloneOrAPhotoAlone) {
   }
 }
 
+TEST(Session, TextModeSendsOnlyTheCellsThatChange) {
+  // A letter at a time in a page of text: one or two of a tile's sixteen
+  // cells are new, and the rest is on the viewer as it is.
+  uint64_t bytes[2] = {}, rects[2] = {};
+  for (const bool cells : {false, true}) {
+    TextRig rig({.text_mode = true, .missing_cells = cells});
+    uint32_t seed = 5;
+    FillStrokes(rig.px, TextRig::W, {0, 0, TextRig::W, TextRig::H}, seed);
+    rig.Frame();
+    rig.Settle();
+    EXPECT_EQ(rig.Diff({0, 0, TextRig::W, TextRig::H}), 0u);
+    const auto before = rig.host->stats();
+    const size_t pictures = rig.pictures;
+    for (int k = 0; k < 12; ++k) {
+      FillStrokes(rig.px, TextRig::W, {16 * (k % 4) + 64, 32, 16, 16}, seed);
+      rig.Frame();
+      EXPECT_EQ(rig.Diff({0, 0, TextRig::W, TextRig::H}), 0u) << "letter " << k;
+      for (int f = 0; f < 4; ++f) rig.Frame();
+    }
+    const auto after = rig.host->stats();
+    bytes[cells] = after.lossless_bytes - before.lossless_bytes;
+    rects[cells] = after.lossless_tiles - before.lossless_tiles;
+    EXPECT_EQ(rig.pictures, pictures);
+    rig.Settle();
+    EXPECT_FALSE(rig.host->work_pending());
+  }
+  EXPECT_EQ(rects[1], 12u);
+  EXPECT_LT(bytes[1] * 3, bytes[0] * 2);  // (some of the whole tile comes from the tile cache)
+}
+
+TEST(Session, TextModeKeepsTextExactBesideSomethingThatKeepsMoving) {
+  // An icon that turns in one cell of a tile of text: up to 3.6.5 the tile
+  // went to the encoder whole for as long as it did, and the text beside the
+  // icon was soft until it stopped.
+  TextRig rig({.text_mode = true});
+  uint32_t seed = 71;
+  FillStrokes(rig.px, TextRig::W, {64, 0, 64, 64}, seed);
+  const Rect icon{64, 16, 16, 16};
+  FillNoise(rig.px, TextRig::W, icon, seed);
+  rig.Frame();
+  rig.Settle();
+  const auto text_off = [&] { return rig.Diff({80, 0, 48, 64}) + rig.Diff({64, 32, 16, 32}); };
+  EXPECT_EQ(text_off(), 0u);
+  const auto before = rig.host->stats();
+  for (int f = 0; f < 30; ++f) {
+    FillNoise(rig.px, TextRig::W, icon, seed);
+    rig.Frame();
+    ASSERT_EQ(text_off(), 0u) << "frame " << f;
+  }
+  // The text was not sent again for it either.
+  EXPECT_EQ(rig.host->stats().lossless_tiles, before.lossless_tiles);
+  rig.Settle();
+  EXPECT_EQ(rig.host->stats().lossless_tiles, before.lossless_tiles);
+  EXPECT_FALSE(rig.host->work_pending());
+}
+
+TEST(Session, TextModeSendsTextOnASoftBackgroundLosslessly) {
+  // A bar that lets what is behind it shine through: no two columns of its
+  // background are quite the same, and strokes on it. As video (up to 3.6.5)
+  // it stayed soft beside sharp text.
+  TextRig rig({.text_mode = true});
+  uint32_t seed = 13;
+  const Rect bar{0, 0, TextRig::W, 24};
+  for (int y = bar.y; y < bar.bottom(); ++y) {
+    for (int x = bar.x; x < bar.right(); ++x) {
+      seed = seed * 1103515245u + 12345u;
+      uint8_t* p = &rig.px[(static_cast<size_t>(y) * TextRig::W + x) * 4];
+      const bool stroke = y >= 6 && y < 16 && x % 5 == 0;
+      p[0] = static_cast<uint8_t>(stroke ? 20 : 160 + x % 64 / 4 + (seed >> 16) % 4);
+      p[1] = static_cast<uint8_t>(stroke ? 20 : 226 + y / 5 + (seed >> 20) % 4);
+      p[2] = static_cast<uint8_t>(stroke ? 20 : 236 + (seed >> 24) % 11);
+    }
+  }
+  const size_t pictures = rig.pictures;
+  rig.Frame();
+  rig.Settle();
+  EXPECT_EQ(rig.pictures, pictures);  // nothing for the encoder
+  EXPECT_EQ(rig.host->ShownQuality(bar), 0);
+  std::lock_guard<std::mutex> lock(rig.shown.mu);
+  int worst_background = 0, worst_stroke = 0;
+  for (int y = bar.y; y < bar.bottom(); ++y) {
+    for (int x = bar.x; x < bar.right(); ++x) {
+      const size_t i = (static_cast<size_t>(y) * TextRig::W + x) * 4;
+      for (int c = 0; c < 3; ++c) {
+        int& worst = rig.px[i] == 20 ? worst_stroke : worst_background;
+        worst = std::max(worst, std::abs(rig.px[i + c] - rig.shown.px[i + c]));
+      }
+    }
+  }
+  EXPECT_LE(worst_stroke, 3);
+  EXPECT_LE(worst_background, 8);  // 3 levels a channel, but for half a percent of the pixels
+}
+
 TEST(Session, TextModeSplitsATileThatKeptChangingOnceItStops) {
   // Typing next to a picture: the tile changes in every frame, goes to the
   // encoder whole while it does (split_hot) and stays rough. Once it stops
   // it is owed, coded again by cells, and its text is exact; then nothing
   // more is sent.
-  TextRig rig({.text_mode = true});
+  // (missing_cells off: with it, and with less of the tile changing, the text
+  // goes out losslessly at once, see the tests below.)
+  TextRig rig({.text_mode = true, .missing_cells = false});
   rig.Settle();
   uint32_t seed = 47;
   TextBesidePhoto(rig.px, TextRig::W, 1, 0, seed);

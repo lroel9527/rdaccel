@@ -222,8 +222,9 @@ class TileLedger {
 
   // --- Poor video and its retakes (text mode). ---
 
-  // New content in the tile: its cells' retakes count from 0 again.
-  void NewContent(size_t idx);
+  // New content in `r` (inside one tile): its cells' retakes count from 0
+  // again.
+  void NewContent(const Rect& r);
   // How often the video of the cell holding pixel (x, y) was taken again
   // since its tile's content changed.
   uint8_t& retakes(int32_t x, int32_t y) {
@@ -258,6 +259,7 @@ class TileLedger {
   void SetPixels(const Rect& r, uint8_t q);
   // A row of the pixels' qualities (width bytes), for measuring.
   uint8_t* PixelRow(int32_t y) { return px_.data() + static_cast<size_t>(y) * width_; }
+  const uint8_t* PixelRow(int32_t y) const { return px_.data() + static_cast<size_t>(y) * width_; }
   // Exact pixels of `r` become kPxVideo: the viewer takes `r` from a picture.
   void TakenFromVideo(const Rect& r);
   uint8_t WorstPixel(const Rect& r) const;

@@ -76,12 +76,9 @@ void TileLedger::EnterArea(size_t idx, uint64_t frame_no, uint64_t now_us) {
   t.stale = 0;  // the area's picture brings it up to date
 }
 
-void TileLedger::NewContent(size_t idx) {
-  const auto col = static_cast<int32_t>(idx % static_cast<size_t>(cols_));
-  const auto row = static_cast<int32_t>(idx / static_cast<size_t>(cols_));
-  const int32_t x1 = std::min(width_, (col + 1) * kTileSize), y1 = std::min(height_, (row + 1) * kTileSize);
-  for (int32_t y = row * kTileSize; y < y1; y += kCellSize) {
-    for (int32_t x = col * kTileSize; x < x1; x += kCellSize) retakes(x, y) = measured(x, y) = 0;
+void TileLedger::NewContent(const Rect& r) {
+  for (int32_t y = r.y / kCellSize * kCellSize; y < r.bottom(); y += kCellSize) {
+    for (int32_t x = r.x / kCellSize * kCellSize; x < r.right(); x += kCellSize) retakes(x, y) = measured(x, y) = 0;
   }
 }
 

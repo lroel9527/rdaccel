@@ -936,7 +936,6 @@ void HostSession::CodeChange(Frame& f, size_t i) {
   // it can be taken as unchanged, so it is coded whole.
   const bool was_stale = t.stale != 0;
   if (f.text) f.recoded[idx] = 1;
-  ledger_.NewContent(idx);
   if (i < f.n_changed) {
     t.coarse = false;  // new content
     for (int32_t y = 0; y < c.rect.h; ++y) {
@@ -953,13 +952,18 @@ void HostSession::CodeChange(Frame& f, size_t i) {
   if (!f.key) ledger_.Settle(idx);
   if (i < f.n_changed && !f.moved.empty() && f.moved[i] && !(t.stale & kStalePlaceholder) &&
       !(!f.unmoved.empty() && f.unmoved[idx])) {
+    ledger_.NewContent(c.rect);
     CodeMovedTile(f, i, was_stale);
     return;
   }
-  if (LoadFromCache(f, i)) return;
-  if (CodeFromSlot(f, i, was_stale)) return;
-  if (CodeSplitTile(f, i)) return;
-  CodeWholeTile(f, i);
+  if (!LoadFromCache(f, i) && !CodeFromSlot(f, i, was_stale)) {
+    if (const auto parts = MissingCells(f, i); parts[0] != c.rect && CodeByCells(f, i, parts)) {
+      for (const Rect& r : parts) ledger_.NewContent(r);
+      return;
+    }
+    if (!CodeByCells(f, i, {{c.rect}})) CodeWholeTile(f, i);
+  }
+  ledger_.NewContent(c.rect);
 }
 
 // A tile that moves arrives by copies; only the rows the moves leave (and
@@ -1093,150 +1097,225 @@ bool HostSession::CodeFromSlot(Frame& f, size_t i, bool was_stale) {
   return true;
 }
 
-// Text mode (HostOptions::split_cells): a tile that does not fit a palette
-// as a whole is looked at in 16 x 16 cells. Its cells of text
-// (tile::LooksLikeText: text beside a shadow, an icon or a translucent
-// panel) go out losslessly, and so do other cells of few colours; the rest
-// goes through the encoder, once: such a tile is not refined or polished
-// (the picture has its lossless cells flattened, and taking the whole tile
-// from it again would paint over them).
-bool HostSession::CodeSplitTile(Frame& f, size_t i) {
-  if (options_.split_cells <= 0 || !f.text ||
-      (i < f.n_changed && (InMotion(f, TileIndex(f.changes[i])) || (f.hot[i] && !options_.split_hot)))) {
-    return false;
-  }
-  const tile::TileChange& c = f.changes[i];
-  codec::PaletteTile probe;
-  if (codec::ExtractReducedPalette(f.in.bgra, c.rect, options_.text_colors, options_.lossless_max_colors, 4096, probe,
-                                   nullptr, /*faithful=*/true)) {
-    return false;
-  }
-  constexpr int32_t kCell = 16;
-  std::vector<Rect> exact_runs, video_runs, as_is;
-  for (int32_t y = c.rect.y; y < c.rect.bottom(); y += kCell) {
-    const int32_t h = std::min(kCell, c.rect.bottom() - y);
-    int last = -1;  // 1 = the open run is lossless, 0 = video
-    for (int32_t x = c.rect.x; x < c.rect.right(); x += kCell) {
-      const Rect cell{x, y, std::min(kCell, c.rect.right() - x), h};
-      // Text always goes out losslessly: in reduced colours where that
-      // stays faithful, else as it is (a cell has at most 256 colours).
-      // Anything else only where it is cheap.
-      const bool reduces = codec::ExtractReducedPalette(f.in.bgra, cell, options_.text_colors,
-                                                        options_.lossless_max_colors, 4096, probe, nullptr, true);
-      const bool is_text = tile::LooksLikeText(f.in.bgra, cell);
-      if (is_text && !reduces) {
-        as_is.push_back(cell);
-        last = -1;
-        continue;
-      }
-      const bool fits = reduces && (is_text || static_cast<int>(probe.colors.size()) <= options_.split_cells);
-      auto& runs = fits ? exact_runs : video_runs;
-      if (last == (fits ? 1 : 0)) {
+namespace {
+
+// The 16 x 16 cells of `tile` that `wanted` picks, as runs joined along rows
+// and then down: `tile` alone if it picks all of them.
+template <class F>
+std::vector<Rect> CellRuns(const Rect& tile, F&& wanted) {
+  std::vector<Rect> runs;
+  bool all = true;
+  for (int32_t y = tile.y; y < tile.bottom(); y += kCellSize) {
+    const int32_t h = std::min(kCellSize, tile.bottom() - y);
+    bool open = false;
+    for (int32_t x = tile.x; x < tile.right(); x += kCellSize) {
+      const Rect cell{x, y, std::min(kCellSize, tile.right() - x), h};
+      const bool take = wanted(cell);
+      all &= take;
+      if (take && open) {
         runs.back().w += cell.w;
-      } else {
+      } else if (take) {
         runs.push_back(cell);
       }
-      last = fits ? 1 : 0;
+      open = take;
     }
   }
-  if (exact_runs.empty() && as_is.empty()) return false;
+  if (all) return {tile};
+  std::vector<Rect> merged;
+  for (const Rect& r : runs) {
+    const auto above = std::find_if(merged.begin(), merged.end(),
+                                    [&](const Rect& m) { return m.x == r.x && m.w == r.w && m.bottom() == r.y; });
+    if (above != merged.end()) {
+      above->h += r.h;
+    } else {
+      merged.push_back(r);
+    }
+  }
+  return merged;
+}
+
+}  // namespace
+
+// The 16 x 16 cells of tile `c` whose pixels differ from the previous frame
+// (f.prev_tile): `c.rect` alone if all of them do.
+std::vector<Rect> HostSession::ChangedCells(const Frame& f, const tile::TileChange& c) const {
+  return CellRuns(c.rect, [&](const Rect& cell) {
+    for (int32_t y = cell.y; y < cell.bottom(); ++y) {
+      if (std::memcmp(f.in.bgra.data + static_cast<size_t>(y) * f.in.bgra.stride + static_cast<size_t>(cell.x) * 4,
+                      f.prev_tile.data() + (static_cast<size_t>(y - c.rect.y) * kTileSize + (cell.x - c.rect.x)) * 4,
+                      static_cast<size_t>(cell.w) * 4) != 0) {
+        return true;
+      }
+    }
+    return false;
+  });
+}
+
+// Text mode: the cells of tile i that the viewer lacks, where it has the rest
+// for good: of a tile that changed the ones that changed, of an owed one the
+// ones at the quality of motion. A letter typed, a caret, a label that
+// shimmers change one to four of a tile's sixteen cells, and a scroll leaves
+// a row of them owed. (Up to 3.6.5 the tile went out again whole each time:
+// 30% of the traffic of typing, 20% of a minute of daily use, and text beside
+// an icon that moved went to the encoder with it.) The whole tile where that
+// is most of it, or where the viewer does not have the rest.
+std::vector<Rect> HostSession::MissingCells(const Frame& f, size_t i) const {
+  const tile::TileChange& c = f.changes[i];
   const size_t idx = TileIndex(c);
-  TileState& t = ledger_[idx];
-  bool video = !video_runs.empty(), deferred = false;
-  // One rect around the cells for the encoder (each part costs the region
-  // list its bytes, and more than a few make the tile rough again); the
-  // lossless runs inside it are flattened below and painted over the
-  // picture by the viewer.
-  if (video) {
-    Rect b = video_runs.front();
-    for (const Rect& r : video_runs) {
+  const std::vector<Rect> all{c.rect};
+  if (!f.text || f.key || f.coarse_now || options_.split_cells <= 0 || !options_.missing_cells || f.refine_option != 0 ||
+      ledger_[idx].stale != 0) {
+    return all;
+  }
+  std::vector<Rect> parts;
+  if (i < f.n_changed) {
+    if (InMotion(f, idx)) return all;
+    parts = ChangedCells(f, c);
+    int64_t unfinished = 0;
+    for (int32_t y = c.rect.y; y < c.rect.bottom(); ++y) {
+      const uint8_t* q = ledger_.PixelRow(y) + c.rect.x;
+      unfinished += std::count(q, q + c.rect.w, kPxVideo);
+    }
+    for (const Rect& r : parts) {
+      for (int32_t y = r.y; y < r.bottom() && unfinished > 0; ++y) {
+        const uint8_t* q = ledger_.PixelRow(y) + r.x;
+        unfinished -= std::count(q, q + r.w, kPxVideo);
+      }
+    }
+    if (unfinished > 0) return all;
+  } else {
+    parts = CellRuns(c.rect, [&](const Rect& cell) { return ledger_.WorstPixel(cell) == kPxVideo; });
+  }
+  constexpr size_t kMaxParts = 6;
+  int64_t px = 0;
+  for (const Rect& r : parts) px += static_cast<int64_t>(r.w) * r.h;
+  if (parts.empty() || parts.size() > kMaxParts || px * 2 > static_cast<int64_t>(c.rect.w) * c.rect.h) return all;
+  return parts;
+}
+
+// Text mode (HostOptions::split_cells): codes `parts` of tile i (its cells
+// the viewer lacks, or all of it) by 16 x 16 cells. Cells of text
+// (tile::LooksLikeText: also beside a shadow, an icon, on a translucent bar)
+// go out losslessly, and so do other cells of few colours; the rest goes
+// through the encoder, once: such a tile is not refined or polished (the
+// picture has its lossless cells flattened, and taking the whole tile from it
+// again would paint over them). False, with nothing done, for a tile that is
+// better sent as one (CodeWholeTile), and for parts that leave more than a
+// few rects to the encoder.
+bool HostSession::CodeByCells(Frame& f, size_t i, const std::vector<Rect>& parts) {
+  const tile::TileChange& c = f.changes[i];
+  const bool whole = parts[0] == c.rect;
+  if (options_.split_cells <= 0 || !f.text ||
+      (whole && i < f.n_changed && (InMotion(f, TileIndex(c)) || (f.hot[i] && !options_.split_hot)))) {
+    return false;
+  }
+  codec::PaletteTile probe;
+  auto reduces = [&](const Rect& r, int smooth_levels) {
+    return codec::ExtractReducedPalette(f.in.bgra, r, options_.text_colors, options_.lossless_max_colors, 4096, probe,
+                                        nullptr, /*faithful=*/true, smooth_levels);
+  };
+  if (whole && reduces(c.rect, 1)) return false;
+  // How a run is sent: in reduced colours with its smooth pixels off by a
+  // level at most, or by kTextSmooth, or (kAsIs) as it is.
+  struct Run {
+    Rect rect;
+    int smooth;
+  };
+  std::vector<Run> exact;
+  std::vector<Rect> video;
+  for (const Rect& part : parts) {
+    if (!whole && reduces(part, 1)) {
+      exact.push_back({part, 1});  // one palette for all of it
+      continue;
+    }
+    for (int32_t y = part.y; y < part.bottom(); y += kCellSize) {
+      const int32_t h = std::min(kCellSize, part.bottom() - y);
+      enum { kNone, kExact1, kExactSoft, kVideo } last = kNone;  // what the open run is
+      for (int32_t x = part.x; x < part.right(); x += kCellSize) {
+        const Rect cell{x, y, std::min(kCellSize, part.right() - x), h};
+        // Text always goes out losslessly: in reduced colours where that
+        // stays faithful, else as it is (a cell has at most 256 colours).
+        // Anything else only where it is cheap. On a soft background the
+        // shades of the background are most of the colours: those may be a
+        // few levels off, which leaves few.
+        const auto kind = tile::KindOfText(f.in.bgra, cell);
+        const auto cheap = [&] { return static_cast<int>(probe.colors.size()) <= options_.split_cells; };
+        auto now = kVideo;
+        if (kind == tile::TextKind::kSoft ? reduces(cell, kTextSmooth) : false) {
+          now = kExactSoft;
+        } else if (reduces(cell, 1) && (kind != tile::TextKind::kNone || cheap())) {
+          now = kExact1;
+        } else if (reduces(cell, kTextSmooth) && (kind != tile::TextKind::kNone || cheap())) {
+          now = kExactSoft;
+        } else if (kind != tile::TextKind::kNone) {
+          exact.push_back({cell, kAsIs});
+          last = kNone;
+          continue;
+        }
+        if (now == last) {
+          (now == kVideo ? video.back() : exact.back().rect).w += cell.w;
+        } else if (now == kVideo) {
+          video.push_back(cell);
+        } else {
+          exact.push_back({cell, now == kExact1 ? 1 : kTextSmooth});
+        }
+        last = now;
+      }
+    }
+  }
+  if (whole && exact.empty()) return false;
+  if (whole && !video.empty()) {
+    // One rect around the cells for the encoder (each part costs the region
+    // list its bytes, and more than a few make the tile rough again); the
+    // lossless runs inside it are flattened below and painted over the
+    // picture by the viewer.
+    Rect b = video.front();
+    for (const Rect& r : video) {
       const int32_t x0 = std::min(b.x, r.x), y0 = std::min(b.y, r.y);
       const int32_t x1 = std::max(b.right(), r.right()), y1 = std::max(b.bottom(), r.bottom());
       b = {x0, y0, x1 - x0, y1 - y0};
     }
-    picture_.Copy(f.in.bgra, b);
+    video = {b};
+  }
+  // (Of a tile in parts each run is a rect of its own: what lies between them
+  // stands, and is not in this frame.)
+  if (video.size() > kMaxPartsPerTile) return false;
+  const size_t idx = TileIndex(c);
+  TileState& t = ledger_[idx];
+  for (const Rect& r : video) {
+    picture_.Copy(f.in.bgra, r);
     tile::TileChange part = c;
-    part.rect = b;
+    part.rect = r;
     f.video_tiles.push_back(part);
     // What is not text gets no more than this picture: finished (the
     // lossless runs below are set exact again).
-    ledger_.SetPixels(b, kPxPolished);
+    ledger_.SetPixels(r, kPxPolished);
   }
   // A run goes out as one rect where its cells share a palette; where they
   // do not (each fits one, the run does not), cell by cell. What then still
   // goes to the encoder is over the lossless budget: text as video for
   // now, owed, and the tile not finished.
-  for (const Rect& r : exact_runs) {
-    if (r.w <= kCell || codec::ExtractReducedPalette(f.in.bgra, r, options_.text_colors, options_.lossless_max_colors,
-                                                     4096, probe, nullptr, true)) {
-      deferred |= CodeRect(f, c, r, false) != kCodedLossless;
+  bool deferred = false;
+  for (const Run& run : exact) {
+    const Rect& r = run.rect;
+    if ((r.w <= kCellSize && r.h <= kCellSize) || reduces(r, run.smooth)) {
+      deferred |= CodeRect(f, c, r, false, run.smooth) != kCodedLossless;
       continue;
     }
-    for (int32_t x = r.x; x < r.right(); x += kCell) {
-      deferred |= CodeRect(f, c, Rect{x, r.y, std::min(kCell, r.right() - x), r.h}, false) != kCodedLossless;
+    for (int32_t x = r.x; x < r.right(); x += kCellSize) {
+      deferred |= CodeRect(f, c, Rect{x, r.y, std::min(kCellSize, r.right() - x), r.h}, false, run.smooth) != kCodedLossless;
     }
   }
-  for (const Rect& r : as_is) {
-    codec::PaletteTile p;
-    if (!codec::ExtractPalette(f.in.bgra, r, 256, p)) continue;  // (cannot happen: 256 pixels)
-    picture_.Fill(r, p.colors[0]);
-    const size_t n = p.colors.size();
-    f.lossless_spent += (3.0 * static_cast<double>(n) + static_cast<double>(r.w) * r.h) * (f.text ? lossless_ratio_ : 1.0);
-    f.lossless_raw += 3.0 * static_cast<double>(n) + static_cast<double>(r.w) * r.h;
-    f.lossless_tiles.push_back(std::move(p));
-    f.lossless_px.push_back(kPxExact);
-    ++f.trace.lossless_rects;
-  }
-  if (deferred) {
-    t.quality = kRough;
+  if (whole) {
+    t.quality = deferred ? kRough : video.empty() ? kExact : kRefined;
+    if (!deferred) t.stale = 0;
   } else {
-    t.quality = video ? kRefined : kExact;
-    t.stale = 0;
+    // By the pixels it holds now: what was coded, and what stood.
+    const uint8_t worst = ledger_.WorstPixel(c.rect);
+    t.quality = worst == kPxExact ? kExact : worst == kPxVideo ? kRough : kRefined;
   }
   t.coarse = false;
   return true;
-}
-
-// The 16 x 16 cells of tile `c` whose pixels differ from the previous frame
-// (f.prev_tile), as runs joined along rows and then down: `c.rect` alone if
-// all of them do.
-std::vector<Rect> HostSession::ChangedCells(const Frame& f, const tile::TileChange& c) const {
-  std::vector<Rect> runs;
-  bool all = true;
-  for (int32_t y = c.rect.y; y < c.rect.bottom(); y += kCellSize) {
-    const int32_t h = std::min(kCellSize, c.rect.bottom() - y);
-    bool open = false;
-    for (int32_t x = c.rect.x; x < c.rect.right(); x += kCellSize) {
-      const int32_t w = std::min(kCellSize, c.rect.right() - x);
-      bool changed = false;
-      for (int32_t row = y; row < y + h && !changed; ++row) {
-        changed = std::memcmp(f.in.bgra.data + static_cast<size_t>(row) * f.in.bgra.stride + static_cast<size_t>(x) * 4,
-                              f.prev_tile.data() + (static_cast<size_t>(row - c.rect.y) * kTileSize + (x - c.rect.x)) * 4,
-                              static_cast<size_t>(w) * 4) != 0;
-      }
-      all &= changed;
-      if (changed && open) {
-        runs.back().w += w;
-      } else if (changed) {
-        runs.push_back({x, y, w, h});
-      }
-      open = changed;
-    }
-  }
-  if (all) return {c.rect};
-  std::vector<Rect> merged;
-  for (const Rect& r : runs) {
-    bool joined = false;
-    for (Rect& m : merged) {
-      if (m.x == r.x && m.w == r.w && m.bottom() == r.y) {
-        m.h += r.h;
-        joined = true;
-        break;
-      }
-    }
-    if (!joined) merged.push_back(r);
-  }
-  return merged;
 }
 
 void HostSession::CodeWholeTile(Frame& f, size_t i) {
@@ -1311,7 +1390,7 @@ void HostSession::CodeWholeTile(Frame& f, size_t i) {
 // Codes `r` (all or part of tile `c`) losslessly if it has few colours,
 // else through the video encoder. Returns kCodedLossless, kCodedVideo, or
 // (text mode) kDeferred: nothing was sent, the tile is stale and owed.
-int HostSession::CodeRectAs(Frame& f, const tile::TileChange& c, const Rect& r, bool is_hot) {
+int HostSession::CodeRectAs(Frame& f, const tile::TileChange& c, const Rect& r, bool is_hot, int smooth_levels) {
   const size_t idx = TileIndex(c);
   // Lossless pays off on content that stays, or on a thin sliver; content
   // that keeps changing is cheaper as video unless it is very simple.
@@ -1363,8 +1442,10 @@ int HostSession::CodeRectAs(Frame& f, const tile::TileChange& c, const Rect& r, 
       // Faithful: text in several colours gets 32 or 64 instead of going
       // to the video encoder (two thirds of a page of highlighted code
       // on a dark background did, at 16).
-      palette = codec::ExtractReducedPalette(f.in.bgra, r, options_.text_colors, options_.lossless_max_colors, 4096, t,
-                                             nullptr, /*faithful=*/true);
+      palette = smooth_levels == kAsIs
+                    ? codec::ExtractPalette(f.in.bgra, r, 256, t)
+                    : codec::ExtractReducedPalette(f.in.bgra, r, options_.text_colors, options_.lossless_max_colors, 4096,
+                                                   t, nullptr, /*faithful=*/true, smooth_levels);
       // Not text (a gradient, a wallpaper, an icon): the video encoder's,
       // which is good at these. (Exact, as without text mode for up to 256
       // colours, such a tile costs 2-3 kB; a scroll over a textured
@@ -1458,8 +1539,8 @@ bool HostSession::InMotion(const Frame& f, size_t idx) const {
   return f.mass_motion && t.moving && t.born == frame_no_ && !f.key;
 }
 
-int HostSession::CodeRect(Frame& f, const tile::TileChange& c, const Rect& r, bool is_hot) {
-  const int how = CodeRectAs(f, c, r, is_hot);
+int HostSession::CodeRect(Frame& f, const tile::TileChange& c, const Rect& r, bool is_hot, int smooth_levels) {
+  const int how = CodeRectAs(f, c, r, is_hot, smooth_levels);
   // (The quick pass's colours are not the tile's own: it is sent again.)
   const uint8_t px = how == kCodedLossless && !f.last_coarse ? kPxExact : kPxVideo;
   ledger_.SetPixels(r, px);
@@ -1591,7 +1672,6 @@ void HostSession::ListCarriedTiles(Frame& f) {
 // painted over the picture anyway) are given to it now, and the tile is
 // left rough, to be refreshed once static.
 void HostSession::CoarsenVideoParts(Frame& f) {
-  constexpr size_t kMaxPartsPerTile = 4;
   std::unordered_map<size_t, std::pair<size_t, Rect>> per_tile;  // parts, bounds
   for (const auto& t : f.region_tiles) {
     auto [it, fresh] = per_tile.try_emplace(TileIndex(t), 0, t.rect);
@@ -1788,7 +1868,7 @@ bool HostSession::EncodePicture(Frame& f, std::string* error, bool* done) {
     // encoder drop more: at 1 Mbps most frames were lost that way.)
     // Text mode: not a part that holds pixels the viewer has exactly. That
     // is the rect around the video cells of a tile sent by cells
-    // (CodeSplitTile): its text is flattened in the picture and went out
+    // (CodeByCells): its text is flattened in the picture and went out
     // with this frame, painted over the rect. Listed with a later picture,
     // the rect is painted over the text instead, and nothing sent the text
     // again: the tile counted as finished (a menu bar item stayed a block of

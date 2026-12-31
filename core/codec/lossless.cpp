@@ -147,7 +147,8 @@ bool ExtractPalette(const ImageView& img, const Rect& r, int max_colors, Palette
 }
 
 bool ExtractReducedPalette(const ImageView& img, const Rect& r, int max_colors, int exact_colors,
-                           int max_source_colors, PaletteTile& out, bool* reduced, bool faithful) {
+                           int max_source_colors, PaletteTile& out, bool* reduced, bool faithful,
+                           int smooth_levels) {
   if (reduced) *reduced = false;
   max_colors = std::clamp(max_colors, 2, 256);
   exact_colors = std::clamp(exact_colors, 1, 256);
@@ -239,10 +240,10 @@ bool ExtractReducedPalette(const ImageView& img, const Rect& r, int max_colors, 
   }
   auto smooth_kept = [&] {
     if (!faithful) return true;
-    constexpr uint32_t kSeen = 3;  // squared distance: one level a channel
+    const auto seen = static_cast<uint32_t>(3 * smooth_levels * smooth_levels);  // squared distance
     uint64_t off = 0;
     for (size_t k = 0; k < n; ++k) {
-      if (nearest_d[k] > kSeen) off += smooth[k];
+      if (nearest_d[k] > seen) off += smooth[k];
     }
     return off * 200 <= static_cast<uint64_t>(r.w) * r.h;  // half a percent of the tile
   };
@@ -280,6 +281,8 @@ bool ExtractReducedPalette(const ImageView& img, const Rect& r, int max_colors, 
   };
   const bool plainly_text = static_cast<int>(n) <= exact_colors;
   const bool gated = faithful || !plainly_text;
+  constexpr double kCell40Db = 3.0 * 255 * 255 / 1e4;  // 19.5: a cell at 40 dB PSNR
+  bool enough = false;
   int limit = max_colors;
   const int last_limit = faithful ? std::min(64, max_colors * 4) : max_colors;
   for (;;) {
@@ -303,7 +306,14 @@ bool ExtractReducedPalette(const ImageView& img, const Rect& r, int max_colors, 
           nearest[k] = id;
         }
       }
+      // A background that may be a few levels off needs one or two colours,
+      // not a dozen shades of it, whose noise is what would cost the bytes.
+      if (faithful && smooth_levels > 1 && close_enough() && smooth_kept() && cells_close(kCell40Db)) {
+        enough = true;
+        break;
+      }
     }
+    if (enough) break;
     if (!gated || (close_enough() && smooth_kept())) break;
     if (limit >= last_limit) {
       // Not with any number of colours tried: not a tile to reduce. (With
@@ -322,7 +332,6 @@ bool ExtractReducedPalette(const ImageView& img, const Rect& r, int max_colors, 
   // pixels; a few rounds. A colour that a cell shown exactly uses stays, so
   // that cell stays exact. Where that would show on the smooth parts or
   // leave the tile less close, the greedy pick stays.
-  constexpr double kCell40Db = 3.0 * 255 * 255 / 1e4;  // 19.5: a cell at 40 dB PSNR
   constexpr int kRounds = 3;
   constexpr size_t kCandidates = 32;  // per group, its most frequent colours
   if (faithful && kept.size() > 2 && !cells_close(kCell40Db)) {

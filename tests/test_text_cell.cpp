@@ -145,6 +145,32 @@ TEST(TextCell, SlowGradientIsNotText) {
   }
 }
 
+TEST(TextCell, StrokesOnABackgroundThatIsNotQuiteOneColourAreText) {
+  // A ramp over six levels, as a translucent bar shows: no value holds a
+  // third, the ramp as a whole does.
+  auto ramp = [](Img& s) {
+    for (int32_t x = 0; x < 16; ++x) s.fill_grey(x, 0, x + 1, 16, static_cast<uint8_t>(230 + x * 6 / 16));
+  };
+  Img s(16, 16);
+  ramp(s);
+  EXPECT_FALSE(s.text());
+  Glyph(s, 0, 0, 30, 30, 30);
+  EXPECT_EQ(rdacore::tile::KindOfText(s.view(), s.all()), rdacore::tile::TextKind::kSoft);
+  Img plain(16, 16);
+  plain.fill_grey(0, 0, 16, 16, 230);
+  Glyph(plain, 0, 0, 30, 30, 30);
+  EXPECT_EQ(rdacore::tile::KindOfText(plain.view(), plain.all()), rdacore::tile::TextKind::kFlat);
+  // Two such ramps, far apart: an edge between two areas.
+  Img e(16, 16);
+  for (int32_t x = 0; x < 16; ++x) e.fill_grey(x, 0, x + 1, 16, static_cast<uint8_t>((x < 8 ? 60 : 200) + x % 8 * 6 / 8));
+  EXPECT_FALSE(e.text());
+  // A background spread wider than that is a gradient, or a photo.
+  Img w(16, 16);
+  for (int32_t x = 0; x < 16; ++x) w.fill_grey(x, 0, x + 1, 16, static_cast<uint8_t>(120 + x * 6));
+  Glyph(w, 0, 0, 10, 10, 10);
+  EXPECT_FALSE(w.text());
+}
+
 TEST(TextCell, ContrastBoundary) {
   ASSERT_EQ(kTextContrast, 16);
   for (int sign : {1, -1}) {

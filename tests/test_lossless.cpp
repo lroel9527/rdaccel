@@ -283,6 +283,45 @@ TEST(Lossless, FaithfulReductionTakesMoreColoursForTextInSeveralColours) {
   EXPECT_FALSE(codec::ExtractReducedPalette({photo.data(), W, H, W * 4}, {0, 0, W, H}, 16, 256, 4096, t, nullptr, true));
 }
 
+TEST(Lossless, AToleranceOnSmoothPixelsKeepsFewColours) {
+  // Strokes on a background whose channels each vary by a few levels: dozens
+  // of colours for the eye to take for one. Not to be off by more than a
+  // level takes most of them; three levels, a few.
+  constexpr int W = 16, H = 16;
+  std::vector<uint8_t> px(static_cast<size_t>(W) * H * 4);
+  std::vector<uint8_t> stroke(static_cast<size_t>(W) * H, 0);
+  for (int y = 0; y < H; ++y) {
+    for (int x = 0; x < W; ++x) {
+      const uint32_t r = Mix(static_cast<uint32_t>(y * W + x) + 7);
+      uint8_t* p = &px[(static_cast<size_t>(y) * W + x) * 4];
+      stroke[static_cast<size_t>(y) * W + x] = x == 4 || y == 8;
+      p[0] = static_cast<uint8_t>(stroke[static_cast<size_t>(y) * W + x] ? 20 : 172 + r % 4);
+      p[1] = static_cast<uint8_t>(stroke[static_cast<size_t>(y) * W + x] ? 20 : 234 + (r >> 8) % 4);
+      p[2] = static_cast<uint8_t>(stroke[static_cast<size_t>(y) * W + x] ? 20 : 248 + (r >> 16) % 4);
+      p[3] = 255;
+    }
+  }
+  const ImageView img{px.data(), W, H, W * 4};
+  codec::PaletteTile fine, soft;
+  const bool fits = codec::ExtractReducedPalette(img, {0, 0, W, H}, 16, 256, 4096, fine, nullptr, true, 1);
+  ASSERT_TRUE(codec::ExtractReducedPalette(img, {0, 0, W, H}, 16, 256, 4096, soft, nullptr, true, 3));
+  EXPECT_LE(soft.colors.size(), 6u);
+  if (fits) EXPECT_GT(fine.colors.size(), 2 * soft.colors.size());
+  std::vector<uint8_t> out(px.size(), 0);
+  codec::PaintPalette(soft, out.data(), W * 4);
+  int64_t sum = 0;
+  int far = 0;
+  for (size_t i = 0; i < px.size(); i += 4) {
+    int d2 = 0;
+    for (int c = 0; c < 3; ++c) d2 += (px[i + c] - out[i + c]) * (px[i + c] - out[i + c]);
+    sum += d2;
+    if (stroke[i / 4]) EXPECT_EQ(d2, 0);
+    far += d2 > 3 * 3 * 3;
+  }
+  EXPECT_LE(far * 200, W * H);     // half a percent of the rect further off than that
+  EXPECT_LE(sum, 20 * W * H);      // 40 dB
+}
+
 // ---- context tiles ---------------------------------------------------------
 
 TEST(Lossless, ContextTilesRoundTripAcrossFramesAndResets) {

@@ -56,9 +56,13 @@ bool ExtractPalette(const ImageView& img, const Rect& r, int max_colors, Palette
 // way returns false; with up to `exact_colors` it can still be coded as it
 // is (ExtractPalette). Without `faithful`, a tile of up to `exact_colors` is
 // reduced to `max_colors` whatever that costs it (a quick first pass).
+// `smooth_levels`: with `faithful`, how many levels a smooth pixel may be off
+// in each channel. 1: not to be seen. More, for small rects of strokes on a
+// background that is not quite one colour: as few colours are then kept as
+// that and 40 dB in every 16 x 16 cell take.
 bool ExtractReducedPalette(const ImageView& img, const Rect& r, int max_colors, int exact_colors,
                            int max_source_colors, PaletteTile& out, bool* reduced = nullptr,
-                           bool faithful = false);
+                           bool faithful = false, int smooth_levels = 1);
 
 // Writes the tile into a BGRA buffer (alpha = 255). The caller guarantees the
 // rect lies inside the buffer.
