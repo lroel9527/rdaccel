@@ -144,6 +144,9 @@ host.SetInputHandler([&](const rdaccel::InputEvent& ev) { injector->Inject(ev); 
 | `rda_host_set_audio_profile`、`set_audio_paused`、`get_audio_status`、`stop_audio` | 任意线程 | 线程安全 |
 | `rda_viewer_read_audio` | 一个调用者（声音的渲染线程） | 不阻塞、不分配、不打日志，可以直接在 Core Audio 的渲染回调里调 |
 | 播放器（`rda_audio_player`） | 自己的线程（真设备：AudioUnit 的渲染线程；空设备：库的线程） | 在 viewer 之前销毁 |
+| `rda_viewer_submit_voice`、`end_voice`、`set_voice_bitrate` | 任意线程 | 线程安全；编码在调用者的线程上做，不能在实时线程上调 |
+| `rda_host_read_voice` | 一个调用者 | 不能是实时线程：系统的解码器不保证实时。喂声音设备时由普通线程读到环形缓冲里，设备的回调只管抄 |
+| 麦克风（`rda_microphone`）的 `on_sound` | 麦克风自己的线程，不是实时的 | 可以直接 `rda_viewer_submit_voice`；不要在里面关麦克风 |
 
 ## 3. 生命周期
 
@@ -177,6 +180,40 @@ rda_audio_player_destroy(player);                  /* 在 viewer 之前 */
 - 统计：`rda_host_stats.bytes_sent` 和 `rda_viewer_stats.bytes_received` 都包含声音；单独的 `audio_*` 字段见头文件。和画面一样不含 UDP/IP 和加密的包头，声音包小，线上每包另有约 56 字节。
 - TCC 在一个进程里按缓存回答：进程开着时在系统设置里给的授权，采集一听到声音就算数（不用重启）；进程开始时查到的“拒绝”也不当真，采集照样建（不静音、不再询问），听到声音就算授权了；但进程开着时撤销的授权查不出来，采集只是从此全是静音，要重启进程才看得到 `NO_PERMISSION`。
 - 测试：设环境变量 `RDACCEL_AUDIO_NULL_OUTPUT=1`，播放器就不打开任何设备，系统声音采集也不让本机静音（`RDACCEL_AUDIO_NO_LOCAL_MUTE` 只管后一件）；`RDA_AUDIO_SOURCE_TEST` 不碰任何设备。
+
+## 3.2 语音（3.11）
+
+反方向的声音：接收端用户说的话传给 host，48 kHz 单声道，32 kbps。
+
+```c
+/* host：收语音，每 5–20 ms 取一次，速度由你定（像声音设备那样） */
+hc.voice = 1;
+...
+float mono[480];
+rda_host_read_voice(host, mono, 480);             /* 没有就是静音 */
+
+/* viewer：可以发语音；有人要用的时候才开麦克风，用完就关 */
+vc.voice = 1;
+...
+rda_microphone_config mc;
+rda_microphone_config_default(&mc);               /* 默认输入设备，消除回声 */
+mc.user = viewer;
+mc.on_sound = [](void* v, const float* mono, size_t n, uint64_t t) {
+  rda_viewer_submit_voice((rda_viewer*)v, mono, n, t);
+};
+rda_microphone_open(&mc, &mic);
+...
+rda_microphone_close(mic);                         /* 在 viewer 之前；关掉就是关掉，菜单栏的橙点也没了 */
+rda_viewer_end_voice(viewer);
+```
+
+- 两边都开了、host 是 3.11 以上、传输带数据报，语音才走；否则 `rda_viewer_submit_voice` 返回 `RDA_ERR_UNSUPPORTED`，还没连上时是 `RDA_ERR_BUSY`，样本丢掉。
+- **什么时候开麦克风由应用决定**，库不会自己打开，也不会预先准备。打开后零点几秒有声音；消除回声要系统准备几秒，这几秒先用没处理过的声音，准备好了自动换过去，不断也不重复。`rda_microphone_status` 说现在用的是哪一种、花了多久、前后两段的响度。
+- 权限（macOS）：应用自己先问（`AVCaptureDevice requestAccessForMediaType:`），Info.plist 要有 `NSMicrophoneUsageDescription`。没有权限时读到的全是零，不报错。
+- 消除回声用系统的 voice processing，只用它收音的一半，不通过它放声音。它开着的时候会把别的声音压低一点，已经设成最少。
+- 除了数字静音（麦克风静音了），什么都发：安静的房间也发，免得切掉小声说的字。所以流量只在麦克风开着的时候有，约 31–33 kbps 加包头；丢包到 1% 时带副本，多一倍。
+- 从说话到 `rda_host_read_voice` 给出来约 45 ms 加网络的单程。
+- 测试：环境变量 `RDACCEL_AUDIO_NULL_INPUT=1` 让 `rda_microphone_open` 一律用算出来的信号，不打开任何设备。
 
 ## 4. 传输怎么选
 
@@ -243,6 +280,7 @@ rda_audio_player_destroy(player);                  /* 在 viewer 之前 */
 | 编码 / 解码 | VideoToolbox，只有 HEVC |
 | 屏幕采集 | ScreenCaptureKit，需要"屏幕录制"权限 |
 | 声音 | 采集：Process Tap，需要“系统声音录制”权限和 `NSAudioCaptureUsageDescription`；播放：默认输出设备 |
+| 语音 | AudioToolbox 的 Opus；麦克风：默认输入设备，可选系统的 voice processing，需要“麦克风”权限和 `NSMicrophoneUsageDescription` |
 | 输入注入 | CGEvent，需要“辅助功能”权限 |
 | 光标 | CoreGraphics + NSCursor |
 | 系统版本 | macOS 14.2+，Apple Silicon 或 Intel（发布包是 universal） |

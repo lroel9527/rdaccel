@@ -1,6 +1,8 @@
 #pragma once
 
-// The viewer's sound, from packets (audio_packet.h) to the speaker:
+// The sound that comes over the network, from packets (audio_packet.h) to
+// whoever plays it: the host's sound at the viewer, and the viewer's voice at
+// the host (3.11, with the system's decoder; no picture to go with):
 //
 //   OnPacket (transport thread) -> lock-free ring -> Read (the audio render
 //   thread): jitter buffer -> Opus decode / loss concealment -> resampler
@@ -43,9 +45,8 @@
 #include <vector>
 
 #include "audio/audio_packet.h"
+#include "audio/frame_decoder.h"
 #include "audio/resampler.h"
-
-struct OpusDecoder;
 
 namespace rdacore::audio {
 
@@ -62,7 +63,13 @@ struct ReceiverStats {
 
 class Receiver {
  public:
-  Receiver();
+  static constexpr double kMinTargetMs = 20, kStartTargetMs = 30, kVoiceMinTargetMs = 35;
+
+  // Null: libopus (CreateLibopusDecoder). min_target_ms: the least the target
+  // delay may be. With 20 ms frames a buffer of 20 ms leaves 10 ms for a
+  // packet to be late, and the copy that repairs a loss (RED) comes 20 ms
+  // after it: kVoiceMinTargetMs leaves 25.
+  explicit Receiver(std::unique_ptr<FrameDecoder> decoder = nullptr, double min_target_ms = kMinTargetMs);
   ~Receiver();
   Receiver(const Receiver&) = delete;
   Receiver& operator=(const Receiver&) = delete;
@@ -78,6 +85,11 @@ class Receiver {
   void NoteFrameShown(uint64_t capture_time_us, uint64_t shown_us);
 
   ReceiverStats stats() const;
+
+  // Another sender takes over, whose positions have nothing to do with those
+  // of the one before: the next Read starts from nothing (what waits in the
+  // ring goes; the counters go on). Any thread.
+  void Restart() { restart_ = true; }
 
  private:
   struct Slot;   // ring entry
@@ -95,16 +107,18 @@ class Receiver {
   int64_t SpurtEnd(int spurt) const;  // end of the newest frame of `spurt`, or -1
   double BufferMs() const;
   void ResetDecoder();
+  void StartOver();
 
   // Ring: written by OnPacket, read by Read.
   static constexpr size_t kRingSlots = 64;
   std::unique_ptr<Slot[]> ring_;
   std::atomic<size_t> ring_write_{0}, ring_read_{0};
+  std::atomic<bool> restart_{false};
 
   // Everything below: Read's thread only.
   static constexpr size_t kFrames = 64;
   std::unique_ptr<Frame[]> frames_;
-  OpusDecoder* dec_ = nullptr;
+  std::unique_ptr<FrameDecoder> dec_;
   Resampler resampler_;
   std::vector<float> pcm_;  // decode scratch
   std::vector<float> fade_;  // crossfade scratch
@@ -119,7 +133,6 @@ class Receiver {
   uint64_t last_arrival_ = 0;
   bool flushing_ = false;  // resampler tail after a spurt ended
   bool played_any_ = false;  // play_ts_ means something: earlier positions are past
-  float softclip_[2] = {};   // opus_pcm_soft_clip's state
   TsUnwrapper unwrap_;
   // Relative delays, for the target.
   struct Delay {
@@ -133,8 +146,9 @@ class Receiver {
   bool have_first_ = false;
   uint64_t first_arrival_ = 0;
   int64_t first_ts_ = 0;
-  double target_ms_ = 30;
-  double jitter_target_ms_ = 30;
+  const double min_target_ms_;
+  double target_ms_;
+  double jitter_target_ms_;
   uint64_t last_target_update_ = 0;
   uint64_t last_underrun_ = 0;
   // Too much buffered since (0 = not).

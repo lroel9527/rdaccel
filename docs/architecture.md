@@ -152,6 +152,10 @@ viewer：数据报 → 无锁环 → rda_viewer_read_audio（渲染线程）：�
 - 发送端（`core/audio/sender`）：静音门（2⁻¹⁵，200 ms 尾巴，之后不发；恢复时带上前一帧，两端都重置编解码器，起音完整），左右相同 500 ms 后按单声道编，有丢包时带副本，对方听不到时暂停。档位（10 ms / 160 kbps，20 ms / 96 kbps）中途可换，Opus 包自带帧长和声道数。
 - 接收端（`core/audio/receiver`）：按样本位置排好的帧；目标延迟跟着测到的抖动（20–60 ms）；缺帧补偿、积压追赶、PI 控制的轻微变速（`core/audio/resampler`，多相 sinc）；和画面对时间（声音早于画面超过 20 ms 时才推迟它）。
 - 协商：能力位 `kCapAudio`，host 只给有这一位的 viewer 采集和发送。
+- **语音**（3.11，接收端到 host）用同一种包、同一条数据报通道和同一个接收端，换掉的只有编解码器：macOS 自带的 Opus（`platform/mac/voice_codec.mm`，AudioConverter），20 ms 一帧、单声道。能力位 `kCapVoice`，host 收、viewer 发。
+  - 发送端（`core/audio/voice_sender`）：位置跟着采集时刻走；麦克风关了就说一声“到此为止”，中间断了 40 ms 以上另起一段；只停数字静音。
+  - 接收端的最小目标延迟是 35 ms（声音是 20 ms）：20 ms 一帧时，缓冲只有 20 ms 的话，补丢包的副本总是晚到。
+  - 麦克风（`core/audio/microphone`、`platform/mac/microphone.mm`）是可选模块：先用默认输入设备直接收音，系统的 voice processing 准备好以后换过去（`MicrophoneMix`），两者重叠的部分只出一次；它在有人说话的 3 秒里只给静音，就算在这台机器上不能用，退回直接收音。默认设备变了、声音服务重启、设备 2 秒没有动静，都重新打开。
 - 播放器（`core/audio/player`、`platform/mac/audio_player.mm`）是可选模块；`RDACCEL_AUDIO_NULL_OUTPUT=1` 时一律用空设备，测试都在这个条件下跑。
 
 ## 自适应码率

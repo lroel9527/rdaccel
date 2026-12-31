@@ -126,6 +126,9 @@ struct HostConfig {
   // 32 bytes shared with the viewer: encrypts and authenticates everything
   // (see transport/secure_transport.h). Empty = plaintext.
   std::vector<uint8_t> encryption_key;
+  // Take the viewer's voice (3.11), where the transport carries datagrams;
+  // read it with ReadVoice().
+  bool voice = false;
   // Initial state and message handlers (see Host::SetStateHandler), set
   // before the connection can change.
   std::function<void(ConnectionState, ConnectionError)> on_state;
@@ -194,6 +197,15 @@ struct HostStats {
   // (TransportStats). Zero unless the transport measures the path.
   uint64_t wire_bytes_sent = 0;
   uint64_t wire_bytes_received = 0;
+  // The viewer's voice (3.11), cumulative over viewers: what came, and how it
+  // went in its jitter buffer (as ViewerStats' sound).
+  uint64_t voice_packets = 0;
+  uint64_t voice_bytes = 0;
+  uint64_t voice_lost = 0;
+  uint64_t voice_late = 0;
+  uint64_t voice_underruns = 0;
+  int32_t voice_buffer_ms = 0;
+  int32_t voice_target_ms = 0;
 };
 
 // The host's sound (1.13; core/audio/).
@@ -321,6 +333,15 @@ class Host {
   void SetAudioProfile(int32_t profile);
   void SetAudioPaused(bool paused);
   AudioStatus audio_status() const;
+
+  // The viewer's voice (HostConfig::voice): fills `mono` with exactly
+  // `frames` samples at 48 kHz, silence where there is none; how many were
+  // sound. Whoever takes it sets the pace: call it as an audio device would
+  // (every 5 to 20 ms). One caller; not a real-time thread, as it decodes
+  // with the system's codec.
+  size_t ReadVoice(float* mono, size_t frames);
+  // The viewer that is connected may send one (proto::kCapVoice).
+  bool voice_offered() const;
 
   // Empty until the first frame has been encoded.
   std::string encoder_name() const;

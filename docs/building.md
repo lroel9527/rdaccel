@@ -12,7 +12,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build -j
 
 ctest --test-dir build -j8           # 全部测试（单元测试、公开 API、平台测试）
-# 或者直接跑，这时自己设 RDACCEL_AUDIO_NULL_OUTPUT=1（声音播放器只用空设备）：
+# 或者直接跑，这时自己设 RDACCEL_AUDIO_NULL_OUTPUT=1 RDACCEL_AUDIO_NULL_INPUT=1（不碰真的声音设备）：
 RDACCEL_AUDIO_NULL_OUTPUT=1 ./build/bin/rdaccel_tests
 RDACCEL_AUDIO_NULL_OUTPUT=1 ./build/bin/rdaccel_platform_tests
 
@@ -22,7 +22,7 @@ open build/bin/rdaccel_loopback.app --args --fps=60 --bitrate=8000000
 
 第一次采集屏幕时 macOS 会要求“屏幕录制”权限：系统设置 → 隐私与安全性 → 屏幕与系统录音，给程序（或运行命令的终端）打开后重启程序。输入注入（`rdaccel_serve --inject`）还需要“辅助功能”权限。采集系统声音（`RDA_AUDIO_SOURCE_SYSTEM`，`rdaccel_serve --audio`）要同一页里的“仅系统音频录制”，它和屏幕录制是两项：应用的 Info.plist 必须有 `NSAudioCaptureUsageDescription`，否则系统直接拒绝、不弹询问；询问在第一次开始读声音时出现，建 tap 本身不问；没有权限时读到的全是零。
 
-**测试不出声**：CTest 给每个测试设 `RDACCEL_AUDIO_NULL_OUTPUT=1`，这时播放器不打开任何输出设备；测试信号都是算出来的，没有测试放声音或改音量。读系统声音的测试默认跳过，`RDACCEL_TEST_AUDIO_TAP=1` 才跑，它建的 tap 不让本机静音（`CATapUnmuted`），读到的样本只数个数、看时间戳，不保存。
+**测试不出声，也不听**：CTest 给每个测试设 `RDACCEL_AUDIO_NULL_OUTPUT=1` 和 `RDACCEL_AUDIO_NULL_INPUT=1`，这时播放器不打开任何输出设备，麦克风模块不打开任何输入设备；测试信号都是算出来的，没有测试放声音或改音量。读系统声音的测试默认跳过，`RDACCEL_TEST_AUDIO_TAP=1` 才跑，它建的 tap 不让本机静音（`CATapUnmuted`），读到的样本只数个数、看时间戳，不保存。
 
 ## 示例和工具
 

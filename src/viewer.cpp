@@ -7,9 +7,13 @@
 #include "transport/secure_transport.h"
 #if RDACCEL_HAVE_AUDIO
 #include "audio/receiver.h"
+#include "audio/voice_sender.h"
 #endif
 #include "capture/capturer.h"
+#include <algorithm>
 #include <cstring>
+#include <deque>
+#include <mutex>
 
 namespace rdacore {
 
@@ -25,6 +29,27 @@ struct Viewer::Impl {
   // Declared after `session` and `link`, so it is destroyed first: its
   // destructor stops the receive thread that calls into them.
   std::unique_ptr<Transport> transport;
+#if RDACCEL_HAVE_AUDIO
+  // The user's voice (ViewerOptions::voice). It sends on `transport`.
+  std::mutex voice_mu;
+  std::unique_ptr<audio::VoiceSender> voice;
+  // The path's loss over the last 5 s, for the voice (under voice_mu).
+  struct PathSample {
+    uint64_t time, sent, lost;
+  };
+  std::deque<PathSample> path;
+  void LookAtPath(uint64_t now) {
+    if (!path.empty() && now - path.back().time < 1'000'000) return;
+    TransportStats st;
+    if (!transport->GetStats(&st)) return;  // a pipe
+    const uint64_t lost = st.packets_lost - std::min(st.packets_lost, st.packets_spurious);
+    path.push_back({now, st.packets_sent, lost});
+    while (path.size() > 1 && now - path.front().time > 5'000'000) path.pop_front();
+    const uint64_t sent = st.packets_sent - path.front().sent;
+    voice->SetLoss(sent > 0 ? static_cast<double>(lost - std::min(lost, path.front().lost)) / static_cast<double>(sent) : 0);
+  }
+#endif
+  bool VoiceGoes() const { return link && link->state() == ConnectionState::kConnected && (link->peer_caps() & proto::kCapVoice); }
 };
 
 Viewer::Viewer(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -108,6 +133,18 @@ std::unique_ptr<Viewer> Viewer::Create(std::unique_ptr<Transport> transport,
                                                  std::move(lo), std::move(h));
     session::Link* link = impl->link.get();
     link->SetAudio(audio);
+#if RDACCEL_HAVE_AUDIO
+    if (options.voice && impl->transport->CarriesDatagrams()) {
+      std::string why;
+      if (auto encoder = audio::CreateVoiceEncoder(&why)) {
+        impl->voice = std::make_unique<audio::VoiceSender>(
+            [t = impl->transport.get()](std::span<const uint8_t> b) { return t->SendDatagram(b); }, std::move(encoder));
+        link->SetVoice(true);
+      } else {
+        log::Warn("viewer: no voice: " + why);
+      }
+    }
+#endif
 #if RDACCEL_HAVE_AUDIO
     if (receiver) {
       impl->transport->SetDatagramReceiver(
@@ -207,6 +244,11 @@ ViewerStats Viewer::stats() const {
     st.av_offset_ms = a.av_offset_ms;
     st.bytes_received += a.bytes;
   }
+  if (impl_->voice) {
+    const auto v = impl_->voice->stats();
+    st.voice_packets = v.packets;
+    st.voice_bytes = v.bytes;
+  }
 #endif
   return st;
 }
@@ -219,6 +261,42 @@ size_t Viewer::ReadAudio(float* out, size_t frames, uint64_t play_time_us) {
 #endif
   std::memset(out, 0, frames * 2 * sizeof(float));
   return 0;
+}
+
+bool Viewer::voice_taken() const {
+#if RDACCEL_HAVE_AUDIO
+  return impl_->voice && impl_->VoiceGoes();
+#else
+  return false;
+#endif
+}
+
+bool Viewer::SubmitVoice(const float* mono, size_t frames, uint64_t capture_time_us) {
+#if RDACCEL_HAVE_AUDIO
+  std::lock_guard<std::mutex> lock(impl_->voice_mu);
+  if (!voice_taken()) return false;
+  impl_->LookAtPath(capture::MonotonicMicros());
+  impl_->voice->Push(mono, frames, capture_time_us);
+  return true;
+#else
+  (void)mono, (void)frames, (void)capture_time_us;
+  return false;
+#endif
+}
+
+void Viewer::EndVoice() {
+#if RDACCEL_HAVE_AUDIO
+  std::lock_guard<std::mutex> lock(impl_->voice_mu);
+  if (voice_taken()) impl_->voice->End();
+#endif
+}
+
+void Viewer::SetVoiceBitrate(int bps) {
+#if RDACCEL_HAVE_AUDIO
+  if (impl_->voice) impl_->voice->SetBitrate(bps);
+#else
+  (void)bps;
+#endif
 }
 
 }  // namespace rdacore

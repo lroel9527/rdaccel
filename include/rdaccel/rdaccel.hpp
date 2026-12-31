@@ -602,6 +602,7 @@ struct HostConfig {
   bool capture_own_windows = false;
   // Text mode (rda_host_config.text_mode): sharp text on very slow links.
   bool text_mode = false;
+  bool voice = false;  // take the viewer's voice (3.11): ReadVoice()
   // Whether a viewer may connect, from its auth token (transport thread).
   // Empty = everyone may.
   std::function<bool(std::span<const uint8_t> token)> auth;
@@ -725,6 +726,7 @@ class Host {
     c.keep_serving = config.keep_serving ? 1 : 0;
     c.capture_own_windows = config.capture_own_windows ? 1 : 0;
     c.text_mode = config.text_mode ? 1 : 0;
+    c.voice = config.voice ? 1 : 0;
     if (!config.encryption_key.empty() && config.encryption_key.size() != 32) {
       create_error_ = "encryption_key must be 32 bytes";
       return;
@@ -872,6 +874,10 @@ class Host {
   void RequestKeyframe() {
     if (h_) rda_host_request_keyframe(h_);
   }
+
+  // The viewer's voice (3.11; rda_host_read_voice): exactly `frames` samples
+  // into `mono`; returns how many were sound.
+  size_t ReadVoice(float* mono, size_t frames) { return rda_host_read_voice(h_, mono, frames); }
 
   // Sound (rda_host_start_audio and the rest).
   bool StartAudio(const AudioConfig& config, std::string* error = nullptr) {
@@ -1033,6 +1039,7 @@ struct ViewerOptions {
   bool allow_plaintext = false;         // needed for UDP without a key
   bool audio = false;  // take the host's sound (1.13): ReadAudio() or an AudioPlayer
   bool sharp_cursor = false;  // cursor images may be finer than the picture (3.9)
+  bool voice = false;  // may send the user's voice (3.11): SubmitVoice()
 };
 
 class Viewer {
@@ -1061,6 +1068,7 @@ class Viewer {
     c.allow_plaintext = options.allow_plaintext;
     c.audio = options.audio ? 1 : 0;
     c.sharp_cursor = options.sharp_cursor ? 1 : 0;
+    c.voice = options.voice ? 1 : 0;
     if (v->state_->h.on_state) {
       c.on_state = [](void* u, rda_state st, rda_status reason) {
         static_cast<State*>(u)->h.on_state(static_cast<ConnectionState>(st), reason);
@@ -1182,6 +1190,13 @@ class Viewer {
   size_t ReadAudio(float* out, size_t frames, uint64_t play_time_us = 0) {
     return rda_viewer_read_audio(v_, out, frames, play_time_us);
   }
+
+  // The user's voice (3.11; rda_viewer_submit_voice): false while the host
+  // does not take it.
+  bool SubmitVoice(const float* mono, size_t frames, uint64_t capture_time_us) {
+    return rda_viewer_submit_voice(v_, mono, frames, capture_time_us) == RDA_OK;
+  }
+  void EndVoice() { rda_viewer_end_voice(v_); }
 
   rda_viewer* handle() const { return v_; }
 

@@ -37,8 +37,8 @@ struct Counter {
 
 TEST(CApi, Version) {
   EXPECT_EQ(rda_version(), RDA_VERSION);
-  EXPECT_EQ(rda_version(), RDA_MAKE_VERSION(3, 10, 1));
-  EXPECT_STREQ(rda_version_string(), "3.10.1");
+  EXPECT_EQ(rda_version(), RDA_MAKE_VERSION(3, 11, 0));
+  EXPECT_STREQ(rda_version_string(), "3.11.0");
   EXPECT_GT(std::strlen(rda_platform_name()), 0u);
   EXPECT_STREQ(rda_status_str(RDA_ERR_TIMEOUT), "RDA_ERR_TIMEOUT");
   EXPECT_STREQ(rda_status_str(static_cast<rda_status>(-999)), "RDA_ERR_UNKNOWN");
@@ -1146,6 +1146,168 @@ TEST(CApi, SoundArguments) {
   rda_host_set_audio_paused(nullptr, 1);
   rda_host_set_audio_profile(nullptr, 1);
   rda_host_destroy(h);
+}
+
+// ---- voice (3.11) -----------------------------------------------------------
+
+namespace {
+
+// A host that takes a voice (or not) and a viewer that may send one (or not),
+// connected and encrypted over a simulated network, 10 ms each way.
+struct VoicePair {
+  rda_host* host = nullptr;
+  rda_viewer* viewer = nullptr;
+  std::atomic<int> host_state{-1}, viewer_state{-1};
+  explicit VoicePair(int host_voice = 1, int viewer_voice = 1, uint32_t viewer_struct_size = sizeof(rda_viewer_config)) {
+    const std::vector<uint8_t> key(32, 7);
+    rda_network_conditions c;
+    rda_network_conditions_default(&c);
+    c.delay_ms = 10;
+    rda_transport *h = nullptr, *v = nullptr;
+    EXPECT_EQ(rda_simulated_network_create(&c, &c, 1, &h, &v), RDA_OK);
+    rda_host_config hc;
+    rda_host_config_default(&hc);
+    EXPECT_EQ(hc.voice, 0);
+    hc.user = this;
+    hc.voice = host_voice;
+    hc.encryption_key = key.data();
+    hc.on_state = [](void* u, rda_state st, rda_status) { static_cast<VoicePair*>(u)->host_state = st; };
+    EXPECT_EQ(rda_host_create(h, &hc, &host), RDA_OK) << rda_last_error();
+    rda_viewer_config vc;
+    rda_viewer_config_default(&vc);
+    EXPECT_EQ(vc.voice, 0);
+    vc.user = this;
+    vc.voice = viewer_voice;
+    vc.encryption_key = key.data();
+    vc.on_state = [](void* u, rda_state st, rda_status) { static_cast<VoicePair*>(u)->viewer_state = st; };
+    vc.struct_size = viewer_struct_size;
+    EXPECT_EQ(rda_viewer_create(v, &vc, &viewer), RDA_OK) << rda_last_error();
+    EXPECT_TRUE(WaitUntil([&] { return host_state == RDA_STATE_CONNECTED && viewer_state == RDA_STATE_CONNECTED; }));
+  }
+  ~VoicePair() {
+    rda_viewer_destroy(viewer);
+    rda_host_destroy(host);
+  }
+  rda_host_stats HostStats() {
+    rda_host_stats s{};
+    s.struct_size = sizeof(s);
+    EXPECT_EQ(rda_host_get_stats(host, &s), RDA_OK);
+    return s;
+  }
+};
+
+}  // namespace
+
+TEST(CApi, AVoiceGoesFromTheViewerToTheHost) {
+  SKIP_WITHOUT_SOUND();
+  VoicePair p;
+  // The host's end, as the server feeds a device: 10 ms every 10 ms.
+  std::atomic<bool> stop{false};
+  std::vector<float> heard;
+  std::vector<uint64_t> heard_at;
+  std::thread reader([&] {
+    std::vector<float> buf(480);
+    auto next = std::chrono::steady_clock::now();
+    while (!stop) {
+      rda_host_read_voice(p.host, buf.data(), buf.size());
+      heard.insert(heard.end(), buf.begin(), buf.end());
+      heard_at.push_back(rda_now_us());
+      next += std::chrono::milliseconds(10);
+      std::this_thread::sleep_until(next);
+    }
+  });
+  // The microphone is opened for 1.5 s: 500 Hz at -20 dBFS.
+  std::vector<float> chunk(480);
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  const uint64_t opened = rda_now_us();
+  auto next = std::chrono::steady_clock::now();
+  for (int k = 0; k < 150; ++k) {
+    for (int i = 0; i < 480; ++i) chunk[static_cast<size_t>(i)] = static_cast<float>(0.1 * std::sin(2 * M_PI * 500 * (k * 480 + i) / 48000.0));
+    next += std::chrono::milliseconds(10);
+    std::this_thread::sleep_until(next);
+    ASSERT_EQ(rda_viewer_submit_voice(p.viewer, chunk.data(), 480, opened + static_cast<uint64_t>(k) * 10'000), RDA_OK) << rda_last_error();
+  }
+  rda_viewer_end_voice(p.viewer);
+  std::this_thread::sleep_for(std::chrono::milliseconds(400));
+  stop = true;
+  reader.join();
+  size_t first = 0;
+  while (first < heard.size() && std::abs(heard[first]) < 0.01) ++first;
+  ASSERT_LT(first + 60'000, heard.size()) << "no voice came out";
+  const uint64_t out_us = heard_at[first / 480] - 10'000 + (first % 480) * 1'000'000 / 48'000;
+  double e = 0;
+  for (size_t i = first + 9'600; i < first + 57'600; ++i) e += static_cast<double>(heard[i]) * heard[i];
+  const double level = 10 * std::log10(e / 48'000 / 0.005);
+  std::printf("voice: %.0f ms after it was said, level %+.2f dB\n", (static_cast<double>(out_us) - static_cast<double>(opened)) / 1000, level);
+  EXPECT_LT(out_us - opened, 130'000u);
+  EXPECT_LT(std::abs(level), 1.0);
+  for (size_t i = heard.size() - 4'800; i < heard.size(); ++i) ASSERT_EQ(heard[i], 0.0f);  // it ended
+
+  const rda_host_stats hs = p.HostStats();
+  rda_viewer_stats vs{};
+  vs.struct_size = sizeof(vs);
+  ASSERT_EQ(rda_viewer_get_stats(p.viewer, &vs), RDA_OK);
+  EXPECT_EQ(vs.voice_packets, 76u);  // 75 frames, and the one that says it is over
+  EXPECT_EQ(hs.voice_packets, vs.voice_packets);
+  EXPECT_EQ(hs.voice_bytes, vs.voice_bytes);
+  EXPECT_EQ(hs.voice_underruns, 0u);
+  EXPECT_EQ(hs.voice_lost, 0u);
+  EXPECT_EQ(hs.audio_packets, 0u);  // the host's own sound is another matter
+}
+
+TEST(CApi, AVoiceNeedsBothSides) {
+  SKIP_WITHOUT_SOUND();
+  const std::vector<float> chunk(480, 0.1f);
+  const auto older = static_cast<uint32_t>(offsetof(rda_viewer_config, voice));
+  for (const auto& [host, viewer, size] : std::vector<std::tuple<int, int, uint32_t>>{
+           {0, 1, sizeof(rda_viewer_config)}, {1, 0, sizeof(rda_viewer_config)}, {1, 1, older}}) {
+    VoicePair p(host, viewer, size);
+    EXPECT_EQ(rda_viewer_submit_voice(p.viewer, chunk.data(), 480, rda_now_us()), RDA_ERR_UNSUPPORTED) << host << viewer;
+    std::vector<float> out(480, 1.0f);
+    EXPECT_EQ(rda_host_read_voice(p.host, out.data(), 480), 0u);
+    EXPECT_EQ(out, std::vector<float>(480, 0.0f));
+    EXPECT_EQ(p.HostStats().voice_packets, 0u);
+  }
+  EXPECT_EQ(rda_viewer_submit_voice(nullptr, chunk.data(), 480, 0), RDA_ERR_INVALID_ARG);
+  rda_viewer_end_voice(nullptr);
+  rda_viewer_set_voice_bitrate(nullptr, 1);
+  EXPECT_EQ(rda_host_read_voice(nullptr, nullptr, 5), 0u);
+}
+
+TEST(CApi, TheMicrophoneInATestIsAComputedSignal) {
+  SKIP_WITHOUT_SOUND();
+  const char* forced = std::getenv("RDACCEL_AUDIO_NULL_INPUT");
+  ASSERT_TRUE(forced && std::string(forced) == "1") << "the test environment has to forbid the real microphone";
+  struct Got {
+    std::atomic<size_t> samples{0};
+    std::atomic<float> peak{0};
+  } got;
+  rda_microphone_config c;
+  rda_microphone_config_default(&c);
+  EXPECT_EQ(c.source, RDA_MICROPHONE_DEVICE);  // asked for, and not given
+  EXPECT_EQ(c.cancel_echo, 1);
+  c.user = &got;
+  c.on_sound = [](void* u, const float* p, size_t n, uint64_t) {
+    auto* g = static_cast<Got*>(u);
+    for (size_t i = 0; i < n; ++i) g->peak = std::max<float>(g->peak, std::abs(p[i]));
+    g->samples += n;
+  };
+  rda_microphone* m = nullptr;
+  ASSERT_EQ(rda_microphone_open(&c, &m), RDA_OK) << rda_last_error();
+  EXPECT_TRUE(WaitUntil([&] { return got.samples > 9'600; }));
+  rda_microphone_status s{};
+  s.struct_size = sizeof(s);
+  ASSERT_EQ(rda_microphone_get_status(m, &s), RDA_OK);
+  EXPECT_EQ(s.state, RDA_MICROPHONE_RUNNING);
+  EXPECT_STREQ(s.message, "test signal");
+  rda_microphone_close(m);
+  const size_t after = got.samples;
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  EXPECT_EQ(got.samples, after);  // closed is closed
+  EXPECT_NEAR(got.peak, 0.1, 0.01);
+  c.source = 5;
+  EXPECT_EQ(rda_microphone_open(&c, &m), RDA_ERR_INVALID_ARG);
+  rda_microphone_close(nullptr);
 }
 
 TEST(CApi, SoundIsUnsupportedWhenBuiltWithout) {

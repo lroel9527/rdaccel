@@ -21,6 +21,7 @@
 #include "capture/capturer.h"
 #include "capture/synthetic_capturer.h"
 #if RDACCEL_HAVE_AUDIO
+#include "audio/microphone.h"
 #include "audio/player.h"
 #endif
 #include "log/log.h"
@@ -187,6 +188,10 @@ static_assert(RDA_KEYCODE_NONE == rdacore::kNoKeyCode);
 // padding (reserved0), so an older caller's struct_size ends before it.
 static_assert(offsetof(rda_viewer_config, reserved0) == offsetof(rda_viewer_config, allow_plaintext) + sizeof(int32_t));
 static_assert(offsetof(rda_viewer_config, audio) == offsetof(rda_viewer_config, reserved0) + sizeof(int32_t));
+// The same for rda_host_config.voice (reserved1).
+static_assert(offsetof(rda_host_config, reserved1) == offsetof(rda_host_config, text_mode) + sizeof(int32_t));
+static_assert(offsetof(rda_host_config, voice) == offsetof(rda_host_config, reserved1) + sizeof(int32_t));
+static_assert(sizeof(void*) != 8 || (offsetof(rda_host_config, voice) == 200 && offsetof(rda_viewer_config, voice) == 104));  // 3.10's sizes
 static_assert(RDA_AUDIO_STATE_OFF == static_cast<int>(rdacore::AudioState::kOff) &&
               RDA_AUDIO_STATE_WAITING_PEER == static_cast<int>(rdacore::AudioState::kWaitingPeer) &&
               RDA_AUDIO_STATE_STARTING == static_cast<int>(rdacore::AudioState::kStarting) &&
@@ -721,6 +726,7 @@ rdacore::HostConfig ToHostConfig(const rda_host_config& c) {
   o.keep_serving = c.keep_serving != 0;
   o.capture_own_windows = c.capture_own_windows != 0;
   o.text_mode = c.text_mode != 0;
+  o.voice = c.voice != 0;
   return o;
 }
 
@@ -1028,6 +1034,13 @@ rda_status rda_host_get_stats(const rda_host* h, rda_host_stats* out) {
   c.audio_dropped_stale = s.audio_dropped_stale;
   c.wire_bytes_sent = s.wire_bytes_sent;
   c.wire_bytes_received = s.wire_bytes_received;
+  c.voice_packets = s.voice_packets;
+  c.voice_bytes = s.voice_bytes;
+  c.voice_lost = s.voice_lost;
+  c.voice_late = s.voice_late;
+  c.voice_underruns = s.voice_underruns;
+  c.voice_buffer_ms = s.voice_buffer_ms;
+  c.voice_target_ms = s.voice_target_ms;
   if (!WriteStruct(c, out)) return Fail(RDA_ERR_INVALID_ARG, "out needs struct_size");
   return RDA_OK;
   RDA_GUARD_END
@@ -1177,6 +1190,7 @@ rda_status rda_viewer_create(rda_transport* transport, const rda_viewer_config* 
   opts.peer_timeout_ms = c.peer_timeout_ms;
   opts.audio = c.audio != 0;  // 0 for a caller whose struct ends before it
   opts.sharp_cursor = c.sharp_cursor != 0;
+  opts.voice = c.voice != 0;
   if (auto err = TakeKey(c.encryption_key, c.allow_plaintext, owned.get(), opts.encryption_key); !err.empty()) {
     return Fail(RDA_ERR_INVALID_ARG, err);
   }
@@ -1345,6 +1359,8 @@ rda_status rda_viewer_get_stats(const rda_viewer* v, rda_viewer_stats* out) {
   c.av_offset_ms = s.av_offset_ms;
   c.wire_bytes_sent = s.wire_bytes_sent;
   c.wire_bytes_received = s.wire_bytes_received;
+  c.voice_packets = s.voice_packets;
+  c.voice_bytes = s.voice_bytes;
   if (!WriteStruct(c, out)) return Fail(RDA_ERR_INVALID_ARG, "out needs struct_size");
   return RDA_OK;
   RDA_GUARD_END
@@ -1415,6 +1431,107 @@ int rda_audio_player_output_muted(const rda_audio_player* p) {
   (void)p;
   return -1;
 #endif
+}
+
+// ---- voice --------------------------------------------------------------------
+
+rda_status rda_viewer_submit_voice(rda_viewer* v, const float* mono, size_t frames, uint64_t capture_time_us) {
+  RDA_GUARD_BEGIN
+  if (!v || (!mono && frames)) return Fail(RDA_ERR_INVALID_ARG, "viewer and samples are required");
+  RDA_NO_AUDIO_RETURN;
+  if (v->viewer->SubmitVoice(mono, frames, capture_time_us)) return RDA_OK;
+  if (v->viewer->state() != rdacore::ConnectionState::kConnected) return Fail(RDA_ERR_BUSY, "not connected");
+  return Fail(RDA_ERR_UNSUPPORTED, "the host takes no voice, or this viewer was not made to send one");
+  RDA_GUARD_END
+}
+
+void rda_viewer_end_voice(rda_viewer* v) {
+  RDA_GUARD_BEGIN
+  if (v) v->viewer->EndVoice();
+  RDA_GUARD_END_VOID
+}
+
+void rda_viewer_set_voice_bitrate(rda_viewer* v, int32_t bps) {
+  RDA_GUARD_BEGIN
+  if (v) v->viewer->SetVoiceBitrate(std::clamp(bps, 12'000, 64'000));
+  RDA_GUARD_END_VOID
+}
+
+size_t rda_host_read_voice(rda_host* h, float* mono, size_t frames) {
+  if (!mono) return 0;
+  try {
+    if (h) return h->host->ReadVoice(mono, frames);
+  } catch (...) {
+  }
+  std::fill_n(mono, frames, 0.0f);
+  return 0;
+}
+
+}  // extern "C"
+
+struct rda_microphone {
+#if RDACCEL_HAVE_AUDIO
+  std::unique_ptr<rdacore::audio::Microphone> microphone;
+#endif
+};
+
+extern "C" {
+
+void rda_microphone_config_default(rda_microphone_config* c) {
+  if (!c) return;
+  *c = rda_microphone_config{};
+  c->struct_size = sizeof(*c);
+  c->source = RDA_MICROPHONE_DEVICE;
+  c->cancel_echo = 1;
+}
+
+rda_status rda_microphone_open(const rda_microphone_config* config, rda_microphone** out) {
+  RDA_GUARD_BEGIN
+  if (!out) return Fail(RDA_ERR_INVALID_ARG, "out is required");
+  *out = nullptr;
+  (void)config;
+  RDA_NO_AUDIO_RETURN;
+#if RDACCEL_HAVE_AUDIO
+  rda_microphone_config c;
+  rda_microphone_config_default(&c);
+  if (config && !ReadStruct(config, c)) return Fail(RDA_ERR_INVALID_ARG, "config needs struct_size");
+  if (c.source != RDA_MICROPHONE_DEVICE && c.source != RDA_MICROPHONE_TEST) {
+    return Fail(RDA_ERR_INVALID_ARG, "source must be RDA_MICROPHONE_DEVICE or _TEST");
+  }
+  auto sound = [fn = c.on_sound, user = c.user](const float* mono, size_t frames, uint64_t t) {
+    if (fn) fn(user, mono, frames, t);
+  };
+  auto m = std::make_unique<rda_microphone>();
+  // Tests (and anything else that sets the variable) never open a device.
+  m->microphone = c.source == RDA_MICROPHONE_TEST || rdacore::audio::NullInputForced()
+                      ? rdacore::audio::OpenTestMicrophone(sound)
+                      : rdacore::audio::OpenDefaultMicrophone({c.cancel_echo != 0}, sound);
+  *out = m.release();
+#endif
+  return RDA_OK;
+  RDA_GUARD_END
+}
+
+void rda_microphone_close(rda_microphone* m) { delete m; }
+
+rda_status rda_microphone_get_status(const rda_microphone* m, rda_microphone_status* out) {
+  RDA_GUARD_BEGIN
+  if (!m || !out) return Fail(RDA_ERR_INVALID_ARG, "microphone and out are required");
+  rda_microphone_status c{};
+  c.struct_size = sizeof(c);
+#if RDACCEL_HAVE_AUDIO
+  const auto s = m->microphone->status();
+  c.state = static_cast<int32_t>(s.state);
+  c.cancels_echo = s.cancels_echo ? 1 : 0;
+  c.start_ms = s.start_ms;
+  c.cancel_start_ms = s.cancel_start_ms;
+  c.first_level_db = s.first_level_db;
+  c.level_db = s.level_db;
+  CopyName(s.message, c.message, sizeof(c.message));
+#endif
+  if (!WriteStruct(c, out)) return Fail(RDA_ERR_INVALID_ARG, "out needs struct_size");
+  return RDA_OK;
+  RDA_GUARD_END
 }
 
 size_t rda_viewer_decoder_name(const rda_viewer* v, char* buf, size_t buf_size) {

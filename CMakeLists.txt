@@ -10,7 +10,7 @@ if(NOT DEFINED ENV{MACOSX_DEPLOYMENT_TARGET} AND
    (NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET OR CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS 14.2))
   set(CMAKE_OSX_DEPLOYMENT_TARGET "14.2" CACHE STRING "Minimum macOS version" FORCE)
 endif()
-project(rdaccel VERSION 3.10.1 LANGUAGES C CXX)
+project(rdaccel VERSION 3.11.0 LANGUAGES C CXX)
 # Pre-release label ("rc1"), empty for a release. The full version, as the
 # library, the packages and the tag (v1.0.0-rc1) show it, is
 # PROJECT_VERSION[-RDACCEL_PRERELEASE].
@@ -127,11 +127,15 @@ if(RDACCEL_AUDIO)
     core/audio/audio_packet.cpp
     core/audio/sender.cpp
     core/audio/receiver.cpp
+    core/audio/libopus_decoder.cpp
+    core/audio/voice_sender.cpp
+    core/audio/microphone.cpp
     core/audio/resampler.cpp
     core/audio/test_signal.cpp
     core/audio/player.cpp
   )
-  list(APPEND RDACCEL_SOURCES platform/mac/audio_tap.mm platform/mac/audio_player.mm)
+  list(APPEND RDACCEL_SOURCES platform/mac/audio_tap.mm platform/mac/audio_player.mm
+    platform/mac/voice_codec.mm platform/mac/microphone.mm)
 endif()
 list(APPEND RDACCEL_SOURCES
   platform/mac/platform_mac.mm
@@ -380,13 +384,15 @@ if(RDACCEL_BUILD_TESTS)
       tests/test_audio_gate.cpp
       tests/test_audio_codec.cpp
       tests/test_audio_resampler.cpp
-      tests/test_audio_jitter.cpp)
+      tests/test_audio_jitter.cpp
+      tests/test_voice.cpp)
   endif()
   target_link_libraries(rdaccel_tests PRIVATE rdaccel_internal GTest::gtest_main)
   include(GoogleTest)
-  # Every test runs with the sound player's null device forced on: nothing
-  # a test does can open a real output device (docs/integration.md, sound).
-  gtest_discover_tests(rdaccel_tests PROPERTIES ENVIRONMENT "RDACCEL_AUDIO_NULL_OUTPUT=1")
+  # Every test runs with the sound player's null device and the microphone's
+  # test signal forced on: nothing a test does can open a real output or
+  # input device (docs/integration.md, sound and voice).
+  gtest_discover_tests(rdaccel_tests PROPERTIES ENVIRONMENT "RDACCEL_AUDIO_NULL_OUTPUT=1;RDACCEL_AUDIO_NULL_INPUT=1")
 
   # Platform codec round trip: encode synthetic frames with the platform
   # encoder and decode them with the platform decoder.
@@ -404,13 +410,13 @@ if(RDACCEL_BUILD_TESTS)
     target_link_libraries(rdaccel_platform_tests PRIVATE "-framework CoreAudio")
   endif()
   gtest_discover_tests(rdaccel_platform_tests DISCOVERY_TIMEOUT 30
-    PROPERTIES ENVIRONMENT "RDACCEL_AUDIO_NULL_OUTPUT=1")
+    PROPERTIES ENVIRONMENT "RDACCEL_AUDIO_NULL_OUTPUT=1;RDACCEL_AUDIO_NULL_INPUT=1")
 
   # The plain C example doubles as a test of the C ABI from C.
   if(RDACCEL_BUILD_EXAMPLES)
     add_test(NAME minimal_c COMMAND rdaccel_minimal_c)
     set_tests_properties(minimal_c PROPERTIES
-      ENVIRONMENT "RDACCEL_AUDIO_NULL_OUTPUT=1")
+      ENVIRONMENT "RDACCEL_AUDIO_NULL_OUTPUT=1;RDACCEL_AUDIO_NULL_INPUT=1")
   endif()
 endif()
 

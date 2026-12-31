@@ -44,6 +44,9 @@ struct ViewerStats {
   // side). Zero unless the transport measures the path (UDP).
   uint64_t wire_bytes_sent = 0;
   uint64_t wire_bytes_received = 0;
+  // This side's voice (3.11): whole packets handed to the transport.
+  uint64_t voice_packets = 0;
+  uint64_t voice_bytes = 0;
 };
 
 struct ViewerHandlers {
@@ -88,6 +91,9 @@ struct ViewerOptions {
   // application that draws a picture of a screen that is not HiDPI on one
   // that is (3.9).
   bool sharp_cursor = false;
+  // This viewer may send its user's voice (SubmitVoice, 3.11), to a host that
+  // takes it and where the transport carries datagrams.
+  bool voice = false;
 };
 
 class Viewer {
@@ -139,6 +145,18 @@ class Viewer {
   // speaker (capture::MonotonicMicros' clock, as rda_now_us), 0 = now. One
   // caller.
   size_t ReadAudio(float* out, size_t frames, uint64_t play_time_us = 0);
+
+  // The user's voice (ViewerOptions::voice): 48 kHz, one channel, any number
+  // of samples a call; capture_time_us on capture::MonotonicMicros' clock.
+  // False (dropped) while there is no connection or the host takes none.
+  // Encodes on the caller's thread: not for a real-time one.
+  bool SubmitVoice(const float* mono, size_t frames, uint64_t capture_time_us);
+  // The microphone was closed: ends the sound at the host cleanly. More may
+  // follow later.
+  void EndVoice();
+  // Whether the host takes it (known once connected).
+  bool voice_taken() const;
+  void SetVoiceBitrate(int bps);
 
   std::string decoder_name() const;
   ViewerStats stats() const;

@@ -56,6 +56,11 @@ inline constexpr uint64_t kCapTrackpad = 512;
 // Viewer: draws cursor images finer than the picture (CursorShape::scale).
 // Not in kCapsAll: the application has to know of it. 3.9.
 inline constexpr uint64_t kCapSharpCursor = 1024;
+// Both: the viewer's voice, in the same packets and datagrams as the host's
+// sound but the other way. A viewer adds it when the application may send
+// one, a host when it takes one; it goes only where both have it, over a
+// transport that carries datagrams. Not in kCapsAll. 3.11.
+inline constexpr uint64_t kCapVoice = 2048;
 inline constexpr uint64_t kCapsAll = kCapMessages | kCapTextInput | kCapContextTiles | kCapContextTiles64 | kCapBulk |
                                      kCapInputMessages | kCapMagnify | kCapTrackpad;
 

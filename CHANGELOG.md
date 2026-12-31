@@ -3,6 +3,19 @@
 版本号遵循语义化版本。从 1.0 起，同一主版本内 C ABI 只加不改（新函数、结构体末尾加字段），
 `find_package(rdaccel 1.0)` 接受任何 1.x。1.0 之前次版本号（0.x）变化时 C ABI 可能有不兼容改动。
 
+## 3.11.0
+
+次版本：语音从接收端传到 host。C ABI 只加不改，新旧版本互通；两边都是 3.11 才有语音，画面和声音不受影响。
+
+- **编解码**用 macOS 自带的 Opus（AudioToolbox），48 kHz 单声道、20 ms 一帧、32 kbps。没有再用一次库里的 libopus：两头都是 Mac，系统自己的更准（频谱误差 1.47 dB，libopus 1.53），延迟也小 2.5 ms。两者互通，测试里用 libopus 解一遍。
+- **传输**和声音共用包格式、数据报、加密和抖动缓冲。`rda_viewer_config.voice`、`rda_host_config.voice`、`rda_viewer_submit_voice`、`rda_viewer_end_voice`、`rda_viewer_set_voice_bitrate`、`rda_host_read_voice`，统计里加 `voice_*`。模拟网络单程 20 ms、抖动 8 ms 时，说出来到 host 读到约 66 ms；丢 3% 时副本把没有连着丢的都补上。
+- **麦克风**是可选模块（`rda_microphone_*`）：只在应用打开到关闭之间开着。先直接收音，零点几秒就有；系统的消除回声要几秒才准备好，好了自动换过去，不断也不重复；它不能用就一直直接收音。
+- `RDACCEL_AUDIO_NULL_INPUT=1`：麦克风模块不打开任何设备，给算出来的信号。CTest 一律设上。
+
+消除回声和直接收音这两部分要真的麦克风，这里只编译和测过切换的逻辑，没有在真设备上跑过。
+
+测试：`VoiceCodec.*`、`VoiceSender.*`、`Voice.*`、`MicrophoneMix.*`、`CApi.AVoice*`、`CApi.TheMicrophoneInATestIsAComputedSignal`；声音和语音的测试在 ASan/UBSan 和 TSan 下也跑过。
+
 ## 3.10.1
 
 修订：省流量时（文字模式）编码器不再扣住大变化后面的画面。C ABI 不变，新旧版本互通，只要被控端更新。

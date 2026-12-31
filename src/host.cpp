@@ -19,7 +19,9 @@
 #include "capture/capturer.h"
 #if RDACCEL_HAVE_AUDIO
 #include "audio/audio_source.h"
+#include "audio/receiver.h"
 #include "audio/sender.h"
+#include "audio/voice_codec.h"
 #endif
 #include "log/log.h"
 #include "platform.h"
@@ -116,8 +118,15 @@ struct Host::Impl {
     std::lock_guard<std::mutex> l(link_mu);
     return link;
   }
-  // Declared after `session` and `link`, so it is destroyed first: its
-  // destructor stops the receive thread that calls into them.
+#if RDACCEL_HAVE_AUDIO
+  // The viewer's voice (3.11, HostConfig::voice). Made with the host, for all
+  // its viewers: ReadVoice's caller knows nothing of who comes and goes. Null:
+  // not taken. The transport's receive thread feeds it.
+  std::unique_ptr<audio::Receiver> voice;
+  std::vector<float> voice_stereo;  // ReadVoice's
+#endif
+  // Declared after `session`, `link` and `voice`, so it is destroyed first:
+  // its destructor stops the receive thread that calls into them.
   std::unique_ptr<Transport> transport;
   // On `transport`; what the session and the cursor send on.
   std::unique_ptr<ViewerGate> gate;
@@ -405,6 +414,9 @@ struct Host::Impl {
     lo.peer_timeout_ms = config.peer_timeout_ms;
     auto l = std::make_shared<session::Link>(session::Link::Role::kHost, t.get(), lo, LinkHandlers());
     l->SetAudio(audio_on);  // offered in the Welcome
+#if RDACCEL_HAVE_AUDIO
+    l->SetVoice(voice != nullptr);
+#endif
     if (secure) {
       secure->SetErrorHandler([lp = l.get()](ConnectionError e, const std::string& msg) {
         log::Warn("host: " + msg);
@@ -422,6 +434,16 @@ struct Host::Impl {
     // Before anything from the new viewer can arrive (the receiver is not
     // set yet), so the application sees the states in order.
     if (announce) NotifyState(ConnectionState::kConnecting, ConnectionError::kNone);
+#if RDACCEL_HAVE_AUDIO
+    if (voice) {
+      // Not from a viewer that has not been accepted. (Nothing comes from
+      // the one before any more: its transport is closed.)
+      voice->Restart();
+      transport->SetDatagramReceiver([lp = l.get(), v = voice.get()](std::span<const uint8_t> b) {
+        if (lp->state() == ConnectionState::kConnected) v->OnPacket(b, capture::MonotonicMicros());
+      });
+    }
+#endif
     transport->SetReceiver(
         [lp = l.get()](Channel ch, std::span<const uint8_t> bytes) { lp->OnReceive(ch, bytes); });
     l->Start();
@@ -880,6 +902,16 @@ Host::Host(std::unique_ptr<Transport> transport, HostConfig config)
                                                             transport::kSecureKeySize));
     transport = std::move(s);
   }
+#if RDACCEL_HAVE_AUDIO
+  if (impl_->config.voice && transport->CarriesDatagrams()) {
+    std::string why;
+    if (auto decoder = audio::CreateVoiceDecoder(&why)) {
+      impl_->voice = std::make_unique<audio::Receiver>(std::move(decoder), audio::Receiver::kVoiceMinTargetMs);
+    } else {
+      log::Warn("host: takes no voice: " + why);
+    }
+  }
+#endif
   impl_->gate = std::make_unique<ViewerGate>(transport.get(), /*open=*/!impl_->config.auth);
   impl_->cursor = std::make_unique<session::CursorSender>(impl_->gate.get());
   impl_->Attach(std::move(transport), /*announce=*/false);
@@ -1104,6 +1136,16 @@ HostStats Host::stats() const {
     st.audio_dropped_stale = dropped;
     st.bytes_sent += a.bytes;
   }
+  if (impl_->voice) {
+    const auto v = impl_->voice->stats();
+    st.voice_packets = v.packets;
+    st.voice_bytes = v.bytes;
+    st.voice_lost = v.lost;
+    st.voice_late = v.late;
+    st.voice_underruns = v.underruns;
+    st.voice_buffer_ms = v.buffer_ms;
+    st.voice_target_ms = v.target_ms;
+  }
 #endif
   return st;
 }
@@ -1178,6 +1220,29 @@ void Host::SetAudioPaused(bool paused) {
   std::lock_guard<std::mutex> l(impl_->audio_mu);
   if (impl_->sender) impl_->sender->SetPaused(paused);
 #endif
+}
+
+bool Host::voice_offered() const {
+  const auto link = impl_->CurrentLink();
+#if RDACCEL_HAVE_AUDIO
+  return impl_->voice && link->state() == ConnectionState::kConnected && (link->peer_caps() & proto::kCapVoice);
+#else
+  return false;
+#endif
+}
+
+size_t Host::ReadVoice(float* mono, size_t frames) {
+#if RDACCEL_HAVE_AUDIO
+  if (impl_->voice) {
+    auto& both = impl_->voice_stereo;
+    both.resize(frames * 2);
+    const size_t sound = impl_->voice->Read(both.data(), frames, 0, capture::MonotonicMicros());
+    for (size_t i = 0; i < frames; ++i) mono[i] = both[2 * i];
+    return sound;
+  }
+#endif
+  std::fill_n(mono, frames, 0.0f);
+  return 0;
 }
 
 AudioStatus Host::audio_status() const {

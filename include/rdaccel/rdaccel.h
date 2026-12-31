@@ -43,8 +43,8 @@ extern "C" {
 /* ---- version ------------------------------------------------------------ */
 
 #define RDA_VERSION_MAJOR 3
-#define RDA_VERSION_MINOR 10
-#define RDA_VERSION_PATCH 1
+#define RDA_VERSION_MINOR 11
+#define RDA_VERSION_PATCH 0
 /* "rc1" and so on for a pre-release, "" for a release. rda_version() does
  * not include it; rda_version_string() does ("1.0.0-rc1"). */
 #define RDA_VERSION_PRERELEASE ""
@@ -552,6 +552,14 @@ typedef struct rda_host_config {
    * than there. The cursor is sent at most 60 times a second. See
    * rda_host_set_text_mode(). */
   int32_t text_mode; /* 0 */
+
+  /* Never read: up to 3.10 the struct ended in 4 bytes of padding here, which
+   * an older caller's struct_size covers and which may hold anything. */
+  int32_t reserved1;
+
+  /* 3.11. 1: take the viewer's voice, over a transport that carries datagrams
+   * (as rda_viewer_config.audio); read it with rda_host_read_voice(). */
+  int32_t voice; /* 0 */
 } rda_host_config;
 
 typedef struct rda_host_stats {
@@ -619,6 +627,15 @@ typedef struct rda_host_stats {
    * measures the path. */
   uint64_t wire_bytes_sent;
   uint64_t wire_bytes_received;
+  /* 3.11: the viewer's voice (rda_host_config.voice), as the sound in
+   * rda_viewer_stats. */
+  uint64_t voice_packets;
+  uint64_t voice_bytes;
+  uint64_t voice_lost;
+  uint64_t voice_late;
+  uint64_t voice_underruns;
+  int32_t voice_buffer_ms;
+  int32_t voice_target_ms;
 } rda_host_stats;
 
 RDA_API void rda_host_config_default(rda_host_config* c);
@@ -745,6 +762,9 @@ typedef struct rda_viewer_config {
    * (rda_cursor_state.image_scale): for drawing the picture of a screen that
    * is not HiDPI on one that is. */
   int32_t sharp_cursor; /* 0 */
+  /* 3.11. 1: this viewer may send its user's voice, over a transport that
+   * carries datagrams, to a host that takes it (rda_viewer_submit_voice()). */
+  int32_t voice; /* 0 */
 } rda_viewer_config;
 
 typedef struct rda_viewer_stats {
@@ -768,6 +788,9 @@ typedef struct rda_viewer_stats {
    * rda_host_stats, from this side). */
   uint64_t wire_bytes_sent;
   uint64_t wire_bytes_received;
+  /* 3.11: this side's voice: whole packets handed to the transport. */
+  uint64_t voice_packets;
+  uint64_t voice_bytes;
 } rda_viewer_stats;
 
 RDA_API void rda_viewer_config_default(rda_viewer_config* c);
@@ -904,6 +927,71 @@ RDA_API void rda_audio_player_destroy(rda_audio_player* p);
 /* 1: the default output is muted or at volume 0; 0: audible; -1: not known
  * (the null device). Read-only. Thread-safe. */
 RDA_API int rda_audio_player_output_muted(const rda_audio_player* p);
+
+/* ---- voice (3.11) --------------------------------------------------------- */
+
+/* The viewer's voice to its host, the other way than the sound above: 48 kHz,
+ * one channel, coded by the system's own Opus (macOS: AudioToolbox), in the
+ * same datagrams. It goes where both sides have it switched on
+ * (rda_viewer_config.voice, rda_host_config.voice) and the host is 3.11 or
+ * later. */
+
+/* Any number of samples per call; capture_time_us (rda_now_us clock): when
+ * the first was captured. Encodes on the caller's thread: not for a real-time
+ * one. RDA_ERR_BUSY while not connected, RDA_ERR_UNSUPPORTED if the host
+ * takes no voice; the samples are dropped. Thread-safe. */
+RDA_API rda_status rda_viewer_submit_voice(rda_viewer* v, const float* mono, size_t frames, uint64_t capture_time_us);
+/* The microphone was closed: the host hears a clean end. More may follow. */
+RDA_API void rda_viewer_end_voice(rda_viewer* v);
+/* 32000; 24000 is still clear and takes a third less. Thread-safe. */
+RDA_API void rda_viewer_set_voice_bitrate(rda_viewer* v, int32_t bps);
+/* Host: fills `mono` with exactly `frames` samples, silence where there is
+ * none; returns how many were sound. The caller sets the pace, as an audio
+ * device does (every 5 to 20 ms); not on a real-time thread. One caller. */
+RDA_API size_t rda_host_read_voice(rda_host* h, float* mono, size_t frames);
+
+/* Optional, like rda_audio_player: this computer's microphone, open from
+ * rda_microphone_open() to rda_microphone_close() and no longer. It is the
+ * default input device, and the next one when that changes. */
+#define RDA_MICROPHONE_DEVICE 0
+#define RDA_MICROPHONE_TEST 1 /* a computed signal; opens no device */
+#define RDA_MICROPHONE_STARTING 1
+#define RDA_MICROPHONE_RUNNING 2
+#define RDA_MICROPHONE_NO_DEVICE 3 /* this computer has none now; goes on when there is one */
+#define RDA_MICROPHONE_FAILED 4    /* tried again every 2 s; see message */
+typedef struct rda_microphone rda_microphone;
+typedef struct rda_microphone_config {
+  uint32_t struct_size;
+  int32_t source; /* RDA_MICROPHONE_DEVICE; the environment variable
+                     RDACCEL_AUDIO_NULL_INPUT=1 makes it _TEST whatever it says */
+  /* 1: take what this computer plays out of what the microphone hears (macOS:
+   * the system's voice processing). It takes over some seconds after the
+   * microphone was opened; until then, and where it does not work, the
+   * microphone is heard as it is. */
+  int32_t cancel_echo; /* 1 */
+  void* user;
+  /* The sound: 48 kHz, one channel. On the microphone's own thread, not a
+   * real-time one. */
+  void (*on_sound)(void* user, const float* mono, size_t frames, uint64_t capture_time_us);
+} rda_microphone_config;
+typedef struct rda_microphone_status {
+  uint32_t struct_size;
+  int32_t state;           /* RDA_MICROPHONE_* */
+  int32_t cancels_echo;    /* 1: the voice processing is what is heard */
+  int32_t start_ms;        /* from opening it to the first sound; -1 = none yet */
+  int32_t cancel_start_ms; /* ... to the voice processing taking over; -1 = not yet */
+  float first_level_db;    /* mean level of the first 5 s of sound, dBFS */
+  float level_db;          /* ... and of all after them */
+  char message[160];
+} rda_microphone_status;
+RDA_API void rda_microphone_config_default(rda_microphone_config* c);
+/* The application asks the user for the permission first (macOS:
+ * AVCaptureDevice, NSMicrophoneUsageDescription): without it there is only
+ * silence. Returns at once; how it goes is in the status. */
+RDA_API rda_status rda_microphone_open(const rda_microphone_config* config, rda_microphone** out);
+/* No callback runs after it returns. Not from the callback. */
+RDA_API void rda_microphone_close(rda_microphone* m);
+RDA_API rda_status rda_microphone_get_status(const rda_microphone* m, rda_microphone_status* out);
 
 /* ---- recordings ---------------------------------------------------------- */
 

@@ -94,6 +94,8 @@ class Link {
   // the handshake; only where the transport carries datagrams. Set before
   // the handshake (the viewer before Start()).
   void SetAudio(bool on) { audio_ = on; }
+  // The viewer's voice (proto::kCapVoice), in the same way.
+  void SetVoice(bool on) { voice_ = on; }
   // The peer's capability bits (proto::kCap*), known once connected.
   uint64_t peer_caps() const { return peer_caps_.load(); }
   LinkError error() const;
@@ -124,7 +126,7 @@ class Link {
 
   std::atomic<LinkState> state_{LinkState::kConnecting};
   std::atomic<uint64_t> peer_caps_{0};
-  std::atomic<bool> audio_{false};
+  std::atomic<bool> audio_{false}, voice_{false};
   mutable std::mutex state_mu_;     // guards error_ with state_ transitions
   std::recursive_mutex cb_mu_;      // serializes state callbacks
   LinkError error_ = LinkError::kNone;

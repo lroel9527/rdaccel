@@ -56,6 +56,7 @@ void Link::Start() {
     hello.caps |= options_.extra_caps;
     if (!transport_->CarriesBulk()) hello.caps &= ~proto::kCapBulk;
     if (audio_ && transport_->CarriesDatagrams()) hello.caps |= proto::kCapAudio;
+    if (voice_ && transport_->CarriesDatagrams()) hello.caps |= proto::kCapVoice;
     SendControl(hello);
   }
   timer_ = std::thread([this] { Timer(); });
@@ -198,6 +199,7 @@ void Link::HandleControl(proto::Message&& m) {
     proto::Welcome welcome;
     if (!transport_->CarriesBulk()) welcome.caps &= ~proto::kCapBulk;
     if (audio_ && transport_->CarriesDatagrams()) welcome.caps |= proto::kCapAudio;
+    if (voice_ && transport_->CarriesDatagrams()) welcome.caps |= proto::kCapVoice;
     SendControl(welcome);
     return;
   }

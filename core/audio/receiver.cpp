@@ -1,12 +1,9 @@
 #include "audio/receiver.h"
 
-#include <opus.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
-#include <stdexcept>
 
 #include "audio/audio_packet.h"
 #include "audio/audio_source.h"
@@ -14,7 +11,7 @@
 namespace rdacore::audio {
 namespace {
 
-constexpr double kMinTargetMs = 20, kMaxTargetMs = 60, kUnderrunMaxTargetMs = 200, kStartTargetMs = 30;
+constexpr double kMaxTargetMs = 60, kUnderrunMaxTargetMs = 200;
 constexpr double kJitterMarginMs = 5;
 constexpr uint64_t kJitterWindowUs = 5'000'000, kMinWindowUs = 10'000'000;
 constexpr uint64_t kUnderrunHoldUs = 30'000'000;
@@ -48,11 +45,14 @@ struct Receiver::Frame {
   uint8_t data[kMaxOpusFrame];
 };
 
-Receiver::Receiver()
-    : ring_(new Slot[kRingSlots]), frames_(new Frame[kFrames]), resampler_(kChannels, 16384) {
-  int err = 0;
-  dec_ = opus_decoder_create(kSampleRate, kChannels, &err);
-  if (!dec_ || err != OPUS_OK) throw std::runtime_error("cannot create the Opus decoder");
+Receiver::Receiver(std::unique_ptr<FrameDecoder> decoder, double min_target_ms)
+    : ring_(new Slot[kRingSlots]),
+      frames_(new Frame[kFrames]),
+      dec_(decoder ? std::move(decoder) : CreateLibopusDecoder()),
+      resampler_(kChannels, 16384),
+      min_target_ms_(min_target_ms),
+      target_ms_(std::max(kStartTargetMs, min_target_ms)),
+      jitter_target_ms_(target_ms_) {
   pcm_.assign(static_cast<size_t>(kMaxFrameSamples) * kChannels, 0.0f);
   fade_.assign(static_cast<size_t>(kCrossfade) * kChannels, 0.0f);
   delays_.resize(kDelays);
@@ -60,9 +60,7 @@ Receiver::Receiver()
   video_.resize(256);
 }
 
-Receiver::~Receiver() {
-  if (dec_) opus_decoder_destroy(dec_);
-}
+Receiver::~Receiver() = default;
 
 void Receiver::OnPacket(std::span<const uint8_t> bytes, uint64_t arrival_us) {
   if (bytes.size() < kPacketHeader + 1 || bytes.size() > kMaxPacket) return;
@@ -135,7 +133,7 @@ int64_t Receiver::SpurtEnd(int spurt) const {
 
 void Receiver::Insert(int64_t ts, uint8_t spurt, std::span<const uint8_t> opus, uint64_t arrival, bool copy) {
   if (opus.empty() || opus.size() > kMaxOpusFrame) return;
-  const int samples = opus_packet_get_nb_samples(opus.data(), static_cast<opus_int32>(opus.size()), kSampleRate);
+  const int samples = dec_->Samples(opus);
   if (samples <= 0 || samples > kMaxFrameSamples) return;
   // Already played or skipped (positions run on through every spurt): late.
   if (played_any_ && ts < play_ts_) {
@@ -211,17 +209,16 @@ void Receiver::Drain(uint64_t now) {
     }
     Insert(ts, p->spurt, p->main, s.arrival, false);
     if (playing_ && p->spurt == cur_spurt_) {
-      NoteLevel(opus_packet_get_nb_samples(p->main.data(), static_cast<opus_int32>(p->main.size()), kSampleRate),
-                s.arrival, now);
+      NoteLevel(dec_->Samples(p->main), s.arrival, now);
     }
     if (!p->red.empty()) {
-      const int rs = opus_packet_get_nb_samples(p->red.data(), static_cast<opus_int32>(p->red.size()), kSampleRate);
+      const int rs = dec_->Samples(p->red);
       if (rs > 0) Insert(ts - rs, p->spurt, p->red, s.arrival, true);
     }
     if (p->end()) {
-      const int ms = opus_packet_get_nb_samples(p->main.data(), static_cast<opus_int32>(p->main.size()), kSampleRate);
+      const int last = dec_->Samples(p->main);
       end_spurt_ = p->spurt;
-      end_ts_ = ts + std::max(ms, 0);
+      end_ts_ = ts + std::max(last, 0);
     }
   }
   ring_read_.store(r, std::memory_order_release);
@@ -248,7 +245,7 @@ void Receiver::UpdateTarget(uint64_t now) {
     std::nth_element(scratch_.begin(), scratch_.begin() + static_cast<std::ptrdiff_t>(k),
                      scratch_.begin() + static_cast<std::ptrdiff_t>(n));
     const double jitter_ms = static_cast<double>(scratch_[k] - lowest) / 1000.0;
-    jitter_target_ms_ = std::clamp(jitter_ms + kJitterMarginMs, kMinTargetMs, cap);
+    jitter_target_ms_ = std::clamp(jitter_ms + kJitterMarginMs, min_target_ms_, cap);
   } else {
     jitter_target_ms_ = std::min(std::max(jitter_target_ms_, kStartTargetMs), cap);
   }
@@ -284,9 +281,31 @@ double Receiver::BufferMs() const {
 }
 
 void Receiver::ResetDecoder() {
-  opus_decoder_ctl(dec_, OPUS_RESET_STATE);
+  dec_->Reset();
   dec_spurt_ = cur_spurt_;
-  softclip_[0] = softclip_[1] = 0;
+}
+
+void Receiver::StartOver() {
+  ring_read_.store(ring_write_.load(std::memory_order_acquire), std::memory_order_release);
+  for (size_t i = 0; i < kFrames; ++i) frames_[i].used = false;
+  resampler_.Reset();
+  dec_->Reset();
+  playing_ = flushing_ = played_any_ = false;
+  cur_spurt_ = dec_spurt_ = end_spurt_ = -1;
+  play_ts_ = end_ts_ = 0;
+  last_samples_ = 480;
+  plc_run_ = 0;
+  last_arrival_ = 0;
+  unwrap_ = TsUnwrapper{};
+  delays_head_ = delays_count_ = 0;
+  have_first_ = false;
+  target_ms_ = jitter_target_ms_ = std::max(kStartTargetMs, min_target_ms_);
+  last_target_update_ = last_underrun_ = over_since_ = 0;
+  out_since_tick_ = level_head_ = level_count_ = 0;
+  level_ms_ = integral_ = ppm_ = 0;
+  have_clock_ = skew_valid_ = false;
+  av_extra_ms_ = 0;
+  ahead_since_ = 0;
 }
 
 bool Receiver::TryStart(uint64_t now) {
@@ -340,10 +359,10 @@ void Receiver::Stop(bool underrun, uint64_t now) {
 void Receiver::DecodeNext(uint64_t now) {
   Frame* f = Find(play_ts_, cur_spurt_);
   if (f) {
-    const int n = opus_decode_float(dec_, f->data, f->len, pcm_.data(), kMaxFrameSamples, 0);
+    const int n = dec_->Decode({f->data, f->len}, pcm_.data(), kMaxFrameSamples);
     f->used = false;
     if (n > 0) {
-      opus_pcm_soft_clip(pcm_.data(), n, kChannels, softclip_);
+      dec_->Limit(pcm_.data(), n);
       resampler_.Write(pcm_.data(), static_cast<size_t>(n));
       play_ts_ += n;
       last_samples_ = n;
@@ -365,7 +384,7 @@ void Receiver::DecodeNext(uint64_t now) {
   }
   if (plc_run_ >= kMaxConcealed) {
     // Ran dry: fade out, and wait for a target's worth again.
-    const int n = opus_decode_float(dec_, nullptr, 0, pcm_.data(), std::min(last_samples_, kCrossfade), 0);
+    const int n = dec_->Conceal(pcm_.data(), std::min(last_samples_, kCrossfade));
     if (n > 0) {
       for (int i = 0; i < n; ++i) {
         const float g = 1.0f - static_cast<float>(i + 1) / static_cast<float>(n);
@@ -377,7 +396,7 @@ void Receiver::DecodeNext(uint64_t now) {
     Stop(true, now);
     return;
   }
-  const int n = opus_decode_float(dec_, nullptr, 0, pcm_.data(), last_samples_, 0);
+  const int n = dec_->Conceal(pcm_.data(), last_samples_);
   ++plc_run_;
   ++lost_;
   if (n > 0) resampler_.Write(pcm_.data(), static_cast<size_t>(n));
@@ -393,7 +412,7 @@ void Receiver::CatchUp() {
   // The old side: the next frame as it would have played.
   int old_n = 0;
   if (Frame* f = Find(play_ts_, cur_spurt_)) {
-    old_n = opus_decode_float(dec_, f->data, f->len, pcm_.data(), kMaxFrameSamples, 0);
+    old_n = dec_->Decode({f->data, f->len}, pcm_.data(), kMaxFrameSamples);
   }
   if (old_n > 0) {
     std::memcpy(fade_.data(), pcm_.data(), static_cast<size_t>(std::min(old_n, kCrossfade)) * kChannels * sizeof(float));
@@ -412,7 +431,7 @@ void Receiver::CatchUp() {
   ++catchups_;
   Frame* f = Find(play_ts_, cur_spurt_);
   if (!f) return;
-  const int n = opus_decode_float(dec_, f->data, f->len, pcm_.data(), kMaxFrameSamples, 0);
+  const int n = dec_->Decode({f->data, f->len}, pcm_.data(), kMaxFrameSamples);
   f->used = false;
   if (n <= 0) return;
   play_ts_ += n;
@@ -426,7 +445,7 @@ void Receiver::CatchUp() {
       }
     }
   }
-  opus_pcm_soft_clip(pcm_.data(), n, kChannels, softclip_);
+  dec_->Limit(pcm_.data(), n);
   resampler_.Write(pcm_.data(), static_cast<size_t>(n));
 }
 
@@ -461,6 +480,7 @@ size_t Receiver::Read(float* out, size_t frames, uint64_t play_time_us, uint64_t
     }
     return sound;
   }
+  if (restart_.exchange(false)) StartOver();
   Drain(now_us);
   // How late the sound plays against the picture: the sample that reaches
   // the speaker at play_time_us is the one the resampler holds next; its
