@@ -5,6 +5,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cmath>
 #include <random>
 #include <vector>
 
@@ -169,6 +171,37 @@ TEST(TextCell, StrokesOnABackgroundThatIsNotQuiteOneColourAreText) {
   for (int32_t x = 0; x < 16; ++x) w.fill_grey(x, 0, x + 1, 16, static_cast<uint8_t>(120 + x * 6));
   Glyph(w, 0, 0, 10, 10, 10);
   EXPECT_FALSE(w.text());
+}
+
+TEST(TextCell, ATileIsInterfaceByItsTextOrItsPlainCells) {
+  using rdacore::tile::LooksLikeInterface;
+  // Soft curves with no text in them, as a wallpaper or a film has: some
+  // cells look like strokes on a soft background, the tile is a picture.
+  Img s(64, 64);
+  int32_t soft = 0;
+  for (int32_t y = 0; y < 64; ++y) {
+    for (int32_t x = 0; x < 64; ++x) {
+      const double d = y - 30 - 9 * std::sin(x / 19.0);
+      const double light = 96 + 3 * std::sin(x / 5.0) + 3 * std::cos(y / 4.0);
+      s.grey(x, y, static_cast<uint8_t>(light + (d < 0 ? 0 : std::min(60.0, d * 7))));
+    }
+  }
+  for (int32_t y = 0; y < 64; y += 16) {
+    for (int32_t x = 0; x < 64; x += 16) soft += s.text({x, y, 16, 16});
+  }
+  EXPECT_GT(soft, 0);
+  EXPECT_FALSE(LooksLikeInterface(s.view(), s.all()));
+  // Two words in a bar across it.
+  Img bar = s;
+  for (int32_t x = 0; x < 64; ++x) bar.fill_grey(x, 0, x + 1, 24, static_cast<uint8_t>(228 + x / 12));
+  Glyph(bar, 0, 0, 30, 30, 30);
+  EXPECT_FALSE(LooksLikeInterface(bar.view(), bar.all()));  // one could be chance
+  Glyph(bar, 32, 0, 30, 30, 30);
+  EXPECT_TRUE(LooksLikeInterface(bar.view(), bar.all()));
+  // Or the plain ground of a window.
+  Img ground = s;
+  ground.fill_grey(0, 0, 64, 16, 250);
+  EXPECT_TRUE(LooksLikeInterface(ground.view(), ground.all()));
 }
 
 TEST(TextCell, ContrastBoundary) {

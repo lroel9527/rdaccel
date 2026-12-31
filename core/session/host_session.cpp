@@ -1225,6 +1225,11 @@ bool HostSession::CodeByCells(Frame& f, size_t i, const std::vector<Rect>& parts
                                         nullptr, /*faithful=*/true, smooth_levels);
   };
   if (whole && reduces(c.rect, 1)) return false;
+  std::optional<bool> looked;  // (looked at once, where a cell depends on it)
+  auto interface = [&] {
+    if (!looked) looked = tile::LooksLikeInterface(f.in.bgra, c.rect);
+    return *looked;
+  };
   // How a run is sent: in reduced colours with its smooth pixels off by a
   // level at most, or by kTextSmooth, or (kAsIs) as it is.
   struct Run {
@@ -1245,19 +1250,23 @@ bool HostSession::CodeByCells(Frame& f, size_t i, const std::vector<Rect>& parts
         const Rect cell{x, y, std::min(kCellSize, part.right() - x), h};
         // Text always goes out losslessly: in reduced colours where that
         // stays faithful, else as it is (a cell has at most 256 colours).
-        // Anything else only where it is cheap. On a soft background the
-        // shades of the background are most of the colours: those may be a
-        // few levels off, which leaves few.
+        // Anything else only where it is cheap.
+        // On a soft background (a menu bar, a toolbar) the shades of the
+        // background are most of the colours: those may be a few levels off,
+        // which leaves few. The same for what lies between the words, so that
+        // such a bar is all of one quality. Only in a tile that is interface:
+        // a film that pauses or a wallpaper is a picture, and stays one.
         const auto kind = tile::KindOfText(f.in.bgra, cell);
         const auto cheap = [&] { return static_cast<int>(probe.colors.size()) <= options_.split_cells; };
+        const bool flat_text = kind == tile::TextKind::kFlat;
         auto now = kVideo;
-        if (kind == tile::TextKind::kSoft ? reduces(cell, kTextSmooth) : false) {
+        if (kind == tile::TextKind::kSoft && interface() && reduces(cell, kTextSmooth)) {
           now = kExactSoft;
-        } else if (reduces(cell, 1) && (kind != tile::TextKind::kNone || cheap())) {
+        } else if (reduces(cell, 1) && (flat_text || cheap() || (kind == tile::TextKind::kSoft && interface()))) {
           now = kExact1;
-        } else if (reduces(cell, kTextSmooth) && (kind != tile::TextKind::kNone || cheap())) {
+        } else if ((flat_text || interface()) && reduces(cell, kTextSmooth) && (flat_text || cheap())) {
           now = kExactSoft;
-        } else if (kind != tile::TextKind::kNone) {
+        } else if (flat_text || (kind == tile::TextKind::kSoft && interface())) {
           exact.push_back({cell, kAsIs});
           last = kNone;
           continue;

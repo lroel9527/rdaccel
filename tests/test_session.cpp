@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <cstdlib>
@@ -2537,6 +2538,30 @@ TEST(Session, TextModeKeepsTextExactBesideSomethingThatKeepsMoving) {
   rig.Settle();
   EXPECT_EQ(rig.host->stats().lossless_tiles, before.lossless_tiles);
   EXPECT_FALSE(rig.host->work_pending());
+}
+
+TEST(Session, TextModeLeavesASoftPictureToTheEncoder) {
+  // A film that pauses, a wallpaper: soft slopes, of which many a cell would
+  // fit a few colours a level or three off. Sent that way a paused film took
+  // half a megabyte; as video it takes one picture.
+  TextRig rig({.text_mode = true});
+  uint32_t seed = 3;
+  for (int y = 0; y < TextRig::H; ++y) {
+    for (int x = 0; x < TextRig::W; ++x) {
+      uint8_t* p = &rig.px[(static_cast<size_t>(y) * TextRig::W + x) * 4];
+      seed = seed * 1103515245u + 12345u;  // with a film's grain
+      const double slope = 40 * std::sin((x + 2 * y) / 41.0) + 30 * std::sin((3 * x - y) / 67.0);
+      p[0] = static_cast<uint8_t>(110 + slope + (seed >> 16) % 4);
+      p[1] = static_cast<uint8_t>(130 + slope / 2 + x / 9.0 + (seed >> 20) % 4);
+      p[2] = static_cast<uint8_t>(150 - slope / 2 + y / 7.0 + (seed >> 24) % 4);
+    }
+  }
+  const auto before = rig.host->stats();
+  rig.Frame();
+  rig.Settle();
+  const auto after = rig.host->stats();
+  EXPECT_EQ(rig.host->ShownQuality({0, 0, TextRig::W, TextRig::H}), 1);  // finished video
+  EXPECT_LE(after.lossless_tiles - before.lossless_tiles, 8u);
 }
 
 TEST(Session, TextModeShowsASpinnerAFewTimesASecondAndItsLastPicture) {
