@@ -9,13 +9,15 @@
 //     timeout). A packet declared lost that is acknowledged after all (it
 //     was only late: jitter, reordering) is counted as a spurious resend.
 //     Where the path reorders, the first two rules wait out a reorder window
-//     learnt from how late such packets came (at most a quarter of the
-//     minimum round trip; none on a path that keeps the order), so a long,
-//     reordering path does not spend most of itself on spurious resends.
+//     learnt from how late such packets came (at most a round trip; none on
+//     a path that keeps the order), so a reordering path does not spend most
+//     of itself on spurious resends.
 //     Each channel is its own ordered byte stream, so a lost video
 //     packet never holds up input, cursor or control bytes.
 //   * Congestion control: a simplified BBR. The sender measures the delivery
-//     rate from acknowledgements and the minimum round-trip time, paces
+//     rate from acknowledgements (over a round trip while it keeps the path
+//     busy; within one burst, by how far apart its acknowledgements come,
+//     where it sends a page at a time) and the minimum round-trip time, paces
 //     packets at about the measured bottleneck rate and caps bytes in flight
 //     at two bandwidth-delay products. Unlike loss-based control it neither
 //     fills the bottleneck buffer (latency stays near the base RTT) nor
@@ -103,6 +105,7 @@ class ReliableTransport final : public transport::ITransport {
     bool app_limited = false;
     bool cwnd_limited = false;  // the window was full when it was sent
     bool fec_covered = false;   // a parity covering it went out
+    uint64_t burst = 0;         // the burst it was sent in (see Burst)
   };
 
   void Run();  // sender / timer thread
@@ -129,6 +132,11 @@ class ReliableTransport final : public transport::ITransport {
   void UpdateFec(uint64_t now);
   void ReleaseAcked(SendStream& s);
   void OnRateSample(const SentPacket& p, uint64_t now);
+  // An acknowledged packet of the burst being followed (or of a newer one,
+  // which is then followed), and, once an acknowledgement has been looked
+  // through, what the burst says of the path.
+  void AddToBurst(uint64_t burst, uint32_t size, uint64_t sent);
+  void JudgeBurst(uint64_t now);
   uint64_t QueuedBytes() const;
   uint64_t Cwnd() const;
   uint64_t ChannelQueued(int c) const;
@@ -178,6 +186,7 @@ class ReliableTransport final : public transport::ITransport {
     uint32_t size = 0;  // datagram bytes
     uint64_t sent = 0;  // when sent
     bool fec_covered = false;
+    uint64_t burst = 0;
   };
   std::map<uint64_t, LostPacket> lost_recent_;
   // Reordering seen on the path: how much earlier than the most recently
@@ -231,6 +240,9 @@ class ReliableTransport final : public transport::ITransport {
 
   // RTT.
   uint64_t srtt_ = 0, rttvar_ = 0, latest_rtt_ = 0;
+  // How much one round trip differs from the one before, on average: the
+  // path's jitter. (rttvar_ grows with a queue of our own as well.)
+  double jitter_ = 0;
   uint64_t min_rtt_ = 0, min_rtt_time_ = 0;
   // The lowest round trip of the last two smoothed ones (100 ms to 1 s):
   // what says a queue stands. A single high sample is often just jitter;
@@ -252,8 +264,35 @@ class ReliableTransport final : public transport::ITransport {
     uint64_t round;
     uint64_t time;  // when it was taken
     double bw;
+    uint64_t burst = 0;  // what this burst showed (Burst), replaced as more of it comes in
   };
   std::deque<BwSample> bw_samples_;
+  // Packets sent back to back (data was waiting all along), as their
+  // acknowledgements come in. An ordinary sample divides what was delivered
+  // by a time that includes the round trip, so a burst shorter than a round
+  // trip shows only its own size over it: pages of 60-160 kB on a 20 Mbps
+  // path 210 ms away read as 4.5 Mbps at most, for the whole session. The
+  // line through "bytes acknowledged" over time leaves the round trip out:
+  // its slope is the rate the path passed the burst on at, or the rate it
+  // was sent at where that was lower.
+  struct Burst {
+    uint64_t id = 0;
+    uint64_t first_sent = 0, last_sent = 0;  // of its packets acknowledged so far
+    double bytes = 0;                        // acknowledged so far
+    bool touched = false;                    // by the acknowledgement at hand
+    uint64_t t0 = 0;                         // when the first acknowledgement came
+    // Sums over the acknowledgements, for two lines on the bytes acknowledged
+    // by then: that of the time, and that of when the last of them was sent.
+    double n = 0, sb = 0, st = 0, sbb = 0, sbt = 0, stt = 0, su = 0, sbu = 0;
+  } burst_;
+  uint64_t burst_id_ = 0;        // of the packets being sent
+  // After a pause a burst goes out this much faster than the estimate, to
+  // find out whether the path takes more (burst_probe_: that is on now).
+  double burst_gain_;
+  bool burst_probe_ = false;
+  double probe_bw_ = 0;     // the estimate when it went out
+  bool probe_more_ = false;  // it showed clearly more: the next goes out faster still
+  uint64_t last_paced_sent_ = 0;  // when a channel's packet last went out
   uint64_t queue_srtt_ = 0;   // the smoothed round trip when it began
   uint64_t queue_since_ = 0;  // when the round trip last rose above 2x its minimum
   double full_bw_ = 0;

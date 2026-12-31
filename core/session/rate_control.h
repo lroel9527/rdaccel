@@ -8,8 +8,9 @@
 //   * when the queue builds or frames were skipped, the encoders' target bitrate drops at once to
 //     85% of the estimated bandwidth; while it stays short the target grows
 //     by 25% per step (at most to twice the estimate, which is only a lower
-//     bound while the sender is application limited), between `min_bps` and
-//     the configured bitrate;
+//     bound while the sender is application limited), and is at least that
+//     85% whether anything uses it or not, between `min_bps` and the
+//     configured bitrate;
 //   * encoders do not always keep to the rate they are given (VideoToolbox
 //     overshoots at low rates): when what they produced over a second
 //     exceeds the target, the encoder is asked for proportionally less;
@@ -67,6 +68,9 @@ class RateController {
   // a few bytes, read ~1 kbps): queue delay and back-off wait for a real one.
   static constexpr uint64_t kStartupUs = 2'000'000;
   static constexpr uint64_t kRecentWindowUs = 250'000;
+  // What a path estimated at `bps` is asked to take once it had a queue: a
+  // little less, so the queue drains.
+  static constexpr int64_t BackedOff(int64_t bps) { return bps * 85 / 100; }
 
   int64_t target_bps() const { return target_; }
   // What the encoder is asked for: the target, less what it was seen to

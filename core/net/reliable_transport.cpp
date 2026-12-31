@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 
 #include "capture/capturer.h"
 #include "proto/wire.h"
@@ -49,6 +50,18 @@ constexpr size_t kQueueSamples = 16;
 constexpr double kStartupGain = 2.885;
 constexpr double kProbeGains[8] = {1.25, 0.75, 1, 1, 1, 1, 1, 1};
 constexpr double kQueueDrainGain = 0.9;
+constexpr double kBurstGainMin = 1.25;  // as the probe up
+// A burst (Burst) says something once this many acknowledgements of it are
+// in, over at least this long: with fewer the arrival times of the packets,
+// some milliseconds apart by jitter alone, say more than the path's rate.
+constexpr double kBurstAcks = 16;
+constexpr uint64_t kBurstMinUs = 8'000;
+// ... and whether the path, not the sender, set its pace, only after longer.
+constexpr double kBurstVerdictAcks = 20;
+constexpr uint64_t kBurstVerdictUs = 20'000;
+// Followed for at most this long: past a round trip or two the ordinary
+// samples show the path.
+constexpr uint64_t kBurstMaxUs = 1'000'000;
 constexpr size_t kMaxAckRanges = 32;
 // Sending order: small interactive channels first, then surface commands,
 // application messages (possibly large: a pasted image), video, and bulk
@@ -80,7 +93,7 @@ void AddRange(std::map<uint64_t, uint64_t>& set, uint64_t s, uint64_t e) {
 }  // namespace
 
 ReliableTransport::ReliableTransport(std::unique_ptr<DatagramSocket> socket, ReliableOptions options)
-    : socket_(std::move(socket)), opt_(options) {
+    : socket_(std::move(socket)), opt_(options), burst_gain_(kBurstGainMin) {
   socket_->SetReceiver([this](std::span<const uint8_t> d) { OnDatagram(d); });
   worker_ = std::thread([this] { Run(); });
 }
@@ -365,7 +378,7 @@ void ReliableTransport::UpdatePacingRate() {
     case Mode::kStartup: gain = kStartupGain; break;
     case Mode::kDrain: gain = 1 / kStartupGain; break;
     case Mode::kProbeBw:
-      gain = kProbeGains[cycle_];
+      gain = cycle_ == 0 && burst_probe_ ? burst_gain_ : kProbeGains[cycle_];
       // Interactive traffic (cursor, input) shares the bottleneck queue
       // with video, so a standing queue there is latency for everything.
       // The max filter tends to sit a little above the true rate (acks
@@ -470,7 +483,29 @@ bool ReliableTransport::SendOne(uint64_t now) {
     backlog_since_ = UINT64_MAX;
     return false;
   }
-  if (backlog_since_ == UINT64_MAX) backlog_since_ = now;
+  if (backlog_since_ == UINT64_MAX) {
+    backlog_since_ = now;
+    ++burst_id_;
+    // After a pause (next to nothing in flight: a pointer's positions, a key)
+    // the probe up comes first: the one round in eight that sends faster than
+    // the estimate hardly ever fell on a page opening, so where the estimate
+    // was low it stayed low.
+    if (mode_ == Mode::kProbeBw && 8 * static_cast<double>(bytes_in_flight_) < bw_ * static_cast<double>(min_rtt_)) {
+      // Where the last one showed clearly more than was known, the path may
+      // have become faster by far: half as much again each time, up to
+      // start-up's gain.
+      burst_gain_ = probe_more_ ? std::min(burst_gain_ * 1.5, kStartupGain) : kBurstGainMin;
+      probe_more_ = false;
+      probe_bw_ = bw_;
+      burst_probe_ = true;
+      cycle_ = 0;
+      cycle_start_ = now;
+      UpdatePacingRate();
+    }
+  } else if (now - std::min(now, last_paced_sent_) >
+             5'000 + static_cast<uint64_t>(4.0 * static_cast<double>(kMaxDatagram) / PacingRate())) {
+    ++burst_id_;  // the window held it back: what follows is a burst of its own
+  }
   int ch = -1;
   uint64_t off = 0, len = 0;
   const bool bulk_held = BulkHeld();
@@ -552,6 +587,8 @@ bool ReliableTransport::SendOne(uint64_t now) {
   // reasons than a queue (late threads on a loaded machine), its delivery
   // rate measures the window, not the path.
   p.cwnd_limited = opt_.congestion_control && bytes_in_flight_ + p.size + kMaxDatagram > Cwnd();
+  p.burst = burst_id_;
+  last_paced_sent_ = now;
   in_flight_[pn] = p;
   bytes_in_flight_ += p.size;
   if (opt_.congestion_control) {
@@ -612,6 +649,7 @@ void ReliableTransport::SendParity(uint64_t now) {
   p.delivered_time = delivered_time_;
   p.first_sent_time = first_sent_time_;
   p.app_limited = true;  // it rides on what the data asked for
+  p.burst = burst_id_;
   in_flight_[pn] = p;
   bytes_in_flight_ += p.size;
   if (opt_.congestion_control) {
@@ -669,7 +707,7 @@ void ReliableTransport::MarkLost(uint64_t pn, const SentPacket& p, uint64_t now)
   bytes_in_flight_ -= p.size;
   if (p.ch == kFecChannel) return;  // a parity: nothing to resend, not data lost
   ++packets_lost_;
-  lost_recent_[pn] = {now, p.size, p.time, p.fec_covered};
+  lost_recent_[pn] = {now, p.size, p.time, p.fec_covered, p.burst};
   // Late acknowledgements come within a few round trips; keep it small.
   while (lost_recent_.size() > 4096 ||
          (!lost_recent_.empty() && now - lost_recent_.begin()->second.time > 2'000'000 + 4 * srtt_)) {
@@ -690,6 +728,74 @@ void ReliableTransport::ReleaseAcked(SendStream& s) {
     }
   }
   while (!s.resend.empty() && s.resend.begin()->second <= s.base) s.resend.erase(s.resend.begin());
+}
+
+void ReliableTransport::AddToBurst(uint64_t burst, uint32_t size, uint64_t sent) {
+  if (burst == 0 || burst < burst_.id) return;
+  if (burst > burst_.id) {
+    burst_ = {};
+    burst_.id = burst;
+    burst_.first_sent = burst_.last_sent = sent;
+  }
+  burst_.first_sent = std::min(burst_.first_sent, sent);
+  burst_.last_sent = std::max(burst_.last_sent, sent);
+  burst_.bytes += size;
+  burst_.touched = true;
+}
+
+// One more acknowledgement of the burst. The line is that of the time on the
+// bytes: the bytes are exact, the times are what jitter moves about. How far
+// they lie from the line tells how sure its slope is, and the rate counts as
+// what it is at least (two standard errors).
+void ReliableTransport::JudgeBurst(uint64_t now) {
+  Burst& b = burst_;
+  if (!b.touched) return;
+  b.touched = false;
+  if (b.n == 0) b.t0 = now;
+  if (now - b.t0 > std::min(kBurstMaxUs, 3 * std::max<uint64_t>(srtt_, 1))) return;
+  const double x = b.bytes / 1e3, t = static_cast<double>(now - b.t0) / 1e3;  // kB, ms
+  const double u = static_cast<double>(b.last_sent - b.first_sent) / 1e3;
+  b.n += 1;
+  b.sb += x;
+  b.st += t;
+  b.sbb += x * x;
+  b.sbt += x * t;
+  b.stt += t * t;
+  b.su += u;
+  b.sbu += x * u;
+  if (!opt_.congestion_control || b.n < kBurstAcks || now - b.t0 < kBurstMinUs) return;
+  const double bb = b.sbb - b.sb * b.sb / b.n, bt = b.sbt - b.sb * b.st / b.n, tt = b.stt - b.st * b.st / b.n;
+  if (bb <= 0 || bt <= 0) return;
+  const double slope = bt / bb;  // ms per kB, which is us per byte
+  const double error = std::sqrt(std::max(0.0, tt - slope * bt) / (b.n - 2) / bb);
+  // It can show no more than it was sent at (acknowledgements that waited
+  // somewhere and came in a bunch would). Both by lines through the same
+  // points: what the pacer sends at once after a pause then weighs the same.
+  const double sent_slope = std::max(1e-6, (b.sbu - b.sb * b.su / b.n) / bb);
+  const double least = 1 / std::max(slope + 2 * error, sent_slope);
+  if (b.n >= kBurstVerdictAcks && now - b.t0 >= kBurstVerdictUs) {
+    // What it took at least, a byte. Jitter spreads a burst out as well (sent
+    // in no time at all, it still comes home over the jitter's width, about
+    // three times the mean difference of two round trips).
+    const double surely = slope - 2 * error - 3 * jitter_ / b.bytes;
+    if (least > 1.1 * probe_bw_) probe_more_ = true;
+    if (0.9 * surely > sent_slope) {
+      probe_more_ = false;
+      // It came home slower than it went out: that is the path's rate, now.
+      // Samples above it are from before the path slowed down, and sending
+      // still faster to find out more (start-up) only fills its queue.
+      std::erase_if(bw_samples_, [&](const BwSample& s) { return s.bw * surely > 1; });
+      if (mode_ == Mode::kStartup) mode_ = Mode::kDrain;
+    }
+  }
+  // One sample a burst, by all of it that has come in: the highest of the
+  // readings along the way would be the one furthest off.
+  const auto own = std::find_if(bw_samples_.begin(), bw_samples_.end(), [&](const BwSample& s) { return s.burst == b.id; });
+  if (own != bw_samples_.end()) {
+    *own = {round_, now, least, b.id};
+  } else if (least >= bw_ || bw_samples_.empty()) {
+    bw_samples_.push_back({round_, now, least, b.id});
+  }
 }
 
 void ReliableTransport::OnRateSample(const SentPacket& p, uint64_t now) {
@@ -813,6 +919,15 @@ void ReliableTransport::OnRateSample(const SentPacket& p, uint64_t now) {
         cycle_ = (cycle_ + 1) % 8;
         cycle_start_ = now;
       }
+      // The round after the probe drains what it queued. After a burst that is
+      // done as soon as no more is in flight than the path holds: slowed down
+      // for a whole round trip, the next page would wait for nothing. (A
+      // transfer that keeps the path full drains for the round.)
+      if (cycle_ == 1 && burst_probe_ &&
+          static_cast<double>(bytes_in_flight_) <= bw_ * static_cast<double>(min_rtt_)) {
+        cycle_ = 2;
+      }
+      if (cycle_ >= 2) burst_probe_ = false;
       break;
   }
   UpdatePacingRate();
@@ -839,7 +954,14 @@ void ReliableTransport::HandleAck(std::span<const uint8_t> payload, uint64_t now
   // before it).
   // The latest count, not the largest: it goes down when a rebuilt packet
   // turns out to have been only late.
+  const uint64_t rebuilt_before = peer_fec_recovered_;
   if (uint64_t rebuilt = 0; r.varint(rebuilt)) peer_fec_recovered_ = rebuilt;
+  // A packet a parity covers may be acknowledged late because the peer
+  // rebuilt it, which is no reordering; that shows in the count. While
+  // parities go out every packet is covered, so leaving out all covered ones
+  // (up to 3.6.5) learnt nothing from then on: with 60 ms of jitter and 1%
+  // loss 46% of the packets were resent for nothing.
+  const bool rebuilt_now = peer_fec_recovered_ != rebuilt_before;
 
   // The reorder window follows the last two epochs of what was seen.
   if (now - reorder_epoch_ > std::max<uint64_t>(1'000'000, 4 * srtt_)) {
@@ -849,7 +971,9 @@ void ReliableTransport::HandleAck(std::span<const uint8_t> payload, uint64_t now
   }
   const uint64_t rack_before = rack_time_;
   auto note_reorder = [&](uint64_t sent, bool fec_covered) {
-    if (any_acked_ && !fec_covered && sent < rack_before) reorder_cur_ = std::max(reorder_cur_, rack_before - sent);
+    if (any_acked_ && !(fec_covered && rebuilt_now) && sent < rack_before) {
+      reorder_cur_ = std::max(reorder_cur_, rack_before - sent);
+    }
     rack_time_ = std::max(rack_time_, sent);
   };
 
@@ -876,6 +1000,7 @@ void ReliableTransport::HandleAck(std::span<const uint8_t> payload, uint64_t now
         AddRange(out_[p.ch].acked, p.offset, p.offset + p.len);
         touched[p.ch] = true;
       }
+      AddToBurst(p.burst, p.size, p.time);
       if (!newest || p.time > newest->time) {
         newest_copy = p;
         newest = &newest_copy;
@@ -898,6 +1023,7 @@ void ReliableTransport::HandleAck(std::span<const uint8_t> payload, uint64_t now
       // estimate) comes out low by every late packet on a jittery path.
       delivered_ += it->second.size;
       delivered_time_ = now;
+      AddToBurst(it->second.burst, it->second.size, it->second.sent);
       it = lost_recent_.erase(it);
     }
   }
@@ -907,7 +1033,12 @@ void ReliableTransport::HandleAck(std::span<const uint8_t> payload, uint64_t now
   }
 
   if (newest_acked) {
+    const uint64_t before = latest_rtt_;
     latest_rtt_ = now - newest->time;
+    if (before != 0) {
+      const auto step = static_cast<double>(std::max(before, latest_rtt_) - std::min(before, latest_rtt_));
+      jitter_ += (step - jitter_) / 16;
+    }
     recent_rtt_.emplace_back(now, latest_rtt_);
     const uint64_t window = std::clamp<uint64_t>(2 * srtt_, 100'000, 1'000'000);
     while (recent_rtt_.size() > 1 && now - recent_rtt_.front().first > window) recent_rtt_.pop_front();
@@ -926,6 +1057,7 @@ void ReliableTransport::HandleAck(std::span<const uint8_t> payload, uint64_t now
       srtt_ = (7 * srtt_ + adjusted) / 8;
     }
   }
+  JudgeBurst(now);
   OnRateSample(newest_data ? *newest_data : *newest, now);
 
   if (!any_acked_ || largest > largest_acked_) largest_acked_ = largest;
@@ -938,15 +1070,15 @@ void ReliableTransport::HandleAck(std::span<const uint8_t> payload, uint64_t now
 }
 
 uint64_t ReliableTransport::ReorderWindow() const {
-  // At most a quarter of the minimum round trip, as in RACK: on a short path
-  // a resend comes back sooner than waiting out the reordering would (and
-  // waiting costs latency); on a long one (a VPN across an ocean, 200-500 ms)
-  // tens of ms of reordering made nearly every packet a spurious resend,
-  // which took half to two thirds of the path (10 Mbps, 20-50 ms). An extra
-  // millisecond on top for the spread of what was seen.
+  // What was seen, and an extra millisecond for its spread, at most a round
+  // trip (as RACK, RFC 8985, once resends turn out needless). A real loss is
+  // resent that much later, but each needless resend takes a packet's room on
+  // the path: up to 3.6.5 the limit was a quarter of the minimum round trip,
+  // 5 ms on a path of 20 ms with 60 ms of jitter, and nearly half of what was
+  // sent there was sent twice (a 150 kB page took 490 ms instead of 315).
   const uint64_t seen = std::max(reorder_cur_, reorder_prev_);
   if (seen == 0) return 0;
-  return std::min(seen + 1000, min_rtt_ / 4);
+  return std::min(seen + 1000, srtt_);
 }
 
 void ReliableTransport::DetectLosses(uint64_t now) {

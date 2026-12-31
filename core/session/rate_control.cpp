@@ -118,7 +118,7 @@ RateController::Decision RateController::Update(uint64_t now_us, const Transport
     congested_us_ = now_us;
     congested_bps_ = st.bandwidth_bps;
     peak_bps_ = st.bandwidth_bps;
-    next = std::min(target_, st.bandwidth_bps * 85 / 100);
+    next = std::min(target_, BackedOff(st.bandwidth_bps));
   } else if (skipped || path_queue || queue_delay_us_ > max_queue_us_ / 2) {
     // The queue is building (frames had to be skipped), so the sender is
     // not application limited and the estimate is the path's rate: back off
@@ -127,7 +127,7 @@ RateController::Decision RateController::Update(uint64_t now_us, const Transport
     // picture, such as the first one, is not a reason to starve the rest).
     congested_us_ = now_us;
     congested_bps_ = st.bandwidth_bps;
-    const int64_t cap = st.bandwidth_bps * 85 / 100;
+    const int64_t cap = BackedOff(st.bandwidth_bps);
     next = target_ > cap ? cap : (draining ? target_ : target_ * 95 / 100);
   } else {
     // While the queue stays short, the estimate only shows what we sent
@@ -152,6 +152,14 @@ RateController::Decision RateController::Update(uint64_t now_us, const Transport
     next = std::min(target_ + target_ / 4, std::max(ceiling, min_bps_));
     next = std::max(next, target_ * 9 / 10);
     if (!encoders_use_it) next = std::min(next, target_);  // hold (or come down), never grow
+    // Never below what backing off leaves it, though, used or not: with no
+    // queue anywhere the path takes that much. The first picture of a session
+    // waits for start-up, which reads as a queue on a path of ~1 Mbps; the
+    // target was cut to 85% of that and stayed there while nothing used it,
+    // whatever the estimate came to be (0.6 to 1.8 Mbps for minutes on a 20
+    // Mbps path 210 ms away). A page that opened then went out at that rate:
+    // its last text was sharp after 0.7 s instead of 0.3.
+    next = std::max(next, BackedOff(st.bandwidth_bps));
   }
   target_ = std::clamp(next, min_bps_, max_bps_);
 

@@ -319,6 +319,29 @@ TEST(RateController, ATargetNothingUsesDoesNotGrow) {
   EXPECT_GT(low.target_bps(), before);
 }
 
+TEST(RateController, TheTargetFollowsTheEstimateUpWithNothingUsingIt) {
+  // A far, fast path: the session's first picture waits for start-up, and the
+  // estimate so far makes that look like a queue on a slow path.
+  session::RateController rc(8'000'000, 300'000, 50);
+  TransportStats st;
+  st.rtt_us = 210'000;
+  st.bandwidth_bps = 1'000'000;
+  st.queued_bytes = 60'000;
+  uint64_t t = 0, sent = 100'000;
+  EXPECT_TRUE(rc.Update(t, st, sent, sent).skip_frame);
+  EXPECT_EQ(rc.target_bps(), 850'000);
+  // The queue is gone and the estimate has found the path; the screen stands
+  // still. The next page must not go out at the old rate.
+  st.queued_bytes = 0;
+  st.bandwidth_bps = 6'000'000;
+  const auto d = rc.Update(t += 300'000, st, sent += 600, sent);
+  EXPECT_EQ(rc.target_bps(), 5'100'000);
+  EXPECT_EQ(d.new_target_bps, 5'100'000);
+  // Used by nothing it goes no higher than that.
+  for (int i = 0; i < 20; ++i) rc.Update(t += 250'000, st, sent += 600, sent);
+  EXPECT_EQ(rc.target_bps(), 5'100'000);
+}
+
 TEST(RateController, JitterIsNotAQueue) {
   // A jittery Wi-Fi path: base round trip 30 ms, each reading up to 120 ms
   // more. The lowest reading of every quarter second stays near the base,
@@ -452,6 +475,93 @@ TEST(RateController, KeepsBackingOffWhileTheQueueDoesNotDrain) {
   for (uint64_t t = 250'000; t <= 1'000'000; t += 250'000) rc.Update(t, st);
   EXPECT_LT(rc.target_bps(), 850'000 * 85 / 100);
   EXPECT_LT(rc.encoder_bps(), 850'000 * 9 / 10);
+}
+
+namespace {
+
+// Bursts of `bytes` every `every_ms` (pages opening) over `down`, a pointer's
+// small packets between them; the host's figures at the end, and how long the
+// last burst took.
+struct Bursts {
+  TransportStats stats;
+  double last_ms = 0;
+};
+Bursts SendBursts(const net::LinkConditions& down, size_t bytes, int every_ms, int count) {
+  net::LinkConditions up = down;
+  up.bandwidth_bps = 0;
+  up.seed = 2;
+  up.bandwidth_schedule.clear();
+  auto [a, b] = net::MakeSimulatedLink(down, up);
+  std::mutex mu;
+  size_t got = 0;
+  std::chrono::steady_clock::time_point last_byte;
+  net::ReliableTransport host(std::move(a));
+  net::ReliableTransport viewer(std::move(b), {.client = true});
+  viewer.SetReceiver([&](Channel ch, std::span<const uint8_t> d) {
+    std::lock_guard<std::mutex> lock(mu);
+    if (ch != Channel::kVideo) return;
+    got += d.size();
+    last_byte = std::chrono::steady_clock::now();
+  });
+  const auto page = Pattern(bytes, 7);
+  const uint8_t pointer[17] = {};
+  auto start = std::chrono::steady_clock::now();
+  for (int i = 0; i < count; ++i) {
+    start = std::chrono::steady_clock::now();
+    host.Send(Channel::kVideo, page);
+    for (int ms = 0; ms < every_ms; ms += 20) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      host.Send(Channel::kCursor, pointer);
+    }
+  }
+  Bursts r;
+  for (int ms = 0; ms < 5000; ms += 5) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    std::lock_guard<std::mutex> lock(mu);
+    if (got >= bytes * static_cast<size_t>(count)) break;
+  }
+  std::lock_guard<std::mutex> lock(mu);
+  EXPECT_EQ(got, bytes * static_cast<size_t>(count));
+  r.last_ms = std::chrono::duration<double, std::milli>(last_byte - start).count();
+  host.GetStats(&r.stats);
+  return r;
+}
+
+}  // namespace
+
+TEST(ReliableTransport, BurstsShorterThanARoundTripShowThePathsRate) {
+  // 100 kB over a 200 ms round trip is 4 Mbps however fast the path is: the
+  // estimate stayed there for the whole session on this 20 Mbps one.
+  const Bursts r = SendBursts({.bandwidth_bps = 20'000'000, .delay_ms = 100, .jitter_ms = 6}, 100'000, 500, 6);
+  EXPECT_GT(r.stats.bandwidth_bps, 14'000'000);
+  EXPECT_LT(r.stats.bandwidth_bps, 24'000'000);
+  EXPECT_LT(r.last_ms, 100 + 40 + 60);  // the path's delay, the page at 20 Mbps, jitter and threads
+}
+
+TEST(ReliableTransport, ABurstThatComesHomeSlowerEndsStartUp) {
+  // A slow path is known after the first page, with no queue kept to find out
+  // more: up to 3.6.5 the pages after it still went out at almost three times
+  // the estimate.
+  const Bursts r = SendBursts({.bandwidth_bps = 2'000'000, .delay_ms = 60, .jitter_ms = 4}, 80'000, 700, 4);
+  EXPECT_TRUE(r.stats.bandwidth_settled);
+  EXPECT_GT(r.stats.bandwidth_bps, 1'700'000);
+  EXPECT_LT(r.stats.bandwidth_bps, 2'400'000);
+}
+
+TEST(ReliableTransport, APathThatBecameFasterIsFoundWithinAFewBursts) {
+  net::LinkConditions c{.bandwidth_bps = 4'000'000, .delay_ms = 60, .jitter_ms = 4};
+  c.bandwidth_schedule = {{1800, 20'000'000}};
+  const Bursts r = SendBursts(c, 100'000, 600, 11);
+  EXPECT_GT(r.stats.bandwidth_bps, 10'000'000);
+}
+
+TEST(ReliableTransport, LatePacketsAreNotResentWhereParitiesGoOutToo) {
+  // Jitter that reorders, and enough loss for parities. While every packet is
+  // covered by one, reordering went unlearnt and nearly half of the packets
+  // were resent for nothing.
+  const Bursts r = SendBursts({.bandwidth_bps = 10'000'000, .delay_ms = 15, .jitter_ms = 50, .loss = 0.01}, 100'000, 300, 14);
+  ASSERT_GT(r.stats.packets_sent, 1000u);
+  EXPECT_LT(static_cast<double>(r.stats.packets_spurious), 0.2 * static_cast<double>(r.stats.packets_sent));
 }
 
 TEST(ReliableTransport, EstimateFollowsABandwidthDrop) {
