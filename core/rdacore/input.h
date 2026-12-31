@@ -19,6 +19,16 @@ enum class InputKind : uint8_t {
   // with this event, in 1/kMagnifyOne (negative: shrinks), `code` one of
   // kGesture*, x and y where the pointer is.
   kMagnify = 8,
+  // Two fingers moving on a trackpad, or a mouse as precise: delta_x and
+  // delta_y in points (signs as kScroll), `code` from ScrollCode: where in
+  // the movement it is, or in the momentum it goes on with. kScroll is for
+  // wheels, which turn in notches.
+  kPreciseScroll = 9,
+  // A double tap with two fingers: zoom to what is under the pointer, or back.
+  kSmartMagnify = 10,
+  // Two fingers turning: `delta_y` in 1/kRotateOne degree, counterclockwise,
+  // `code` as kMagnify.
+  kRotate = 11,
 };
 
 // Where in a gesture an event is: began, any number of changed, then ended
@@ -27,6 +37,13 @@ inline constexpr uint32_t kGestureBegan = 1;
 inline constexpr uint32_t kGestureChanged = 2;
 inline constexpr uint32_t kGestureEnded = 3;
 inline constexpr uint32_t kGestureCancelled = 4;
+inline constexpr uint32_t kGestureMayBegin = 5;  // kPreciseScroll: fingers rest, nothing moves yet
+// kPreciseScroll's `code`: the phase of the fingers and of the momentum
+// (began, changed, ended), 0 = none. A mouse has neither.
+inline constexpr uint32_t ScrollCode(uint32_t phase, uint32_t momentum) { return phase | momentum << 8; }
+inline constexpr uint32_t ScrollPhase(uint32_t code) { return code & 0xff; }
+inline constexpr uint32_t ScrollMomentum(uint32_t code) { return code >> 8; }
+inline constexpr int32_t kRotateOne = 1000;  // one degree
 inline constexpr int32_t kMagnifyOne = 100000;  // the scale grows by its own size: twice as large
 
 inline constexpr uint32_t kButtonLeft = 1;
@@ -47,7 +64,10 @@ struct InputEvent {
   InputKind kind = InputKind::kMouseMove;
   int32_t x = 0;  // host physical pixels (mouse events)
   int32_t y = 0;
-  int32_t delta_x = 0;  // scroll; delta_y also the change of a pinch
+  // Scroll; delta_y also the change of a pinch or a rotation. Mouse buttons:
+  // delta_x is which click in a row this is, by the viewer's count (2: the
+  // second of a double click); 0 = it does not say.
+  int32_t delta_x = 0;
   int32_t delta_y = 0;
   // Mouse events: a button (kButton*). Key events: a USB HID usage from the
   // keyboard page 0x07 (0x04 = A, 0x28 = Enter, 0xE0 = left Control, ...),
@@ -63,7 +83,14 @@ inline constexpr bool IsUnicodeScalar(uint32_t c) {
   return c >= 1 && c <= 0x10FFFF && (c < 0xD800 || c > 0xDFFF);
 }
 
-// What a kMagnify event may carry in `code`.
-inline constexpr bool IsGesturePhase(uint32_t c) { return c >= kGestureBegan && c <= kGestureCancelled; }
+// Whether an event of this kind may carry `code`.
+inline constexpr bool IsGestureCode(InputKind kind, uint32_t c) {
+  switch (kind) {
+    case InputKind::kMagnify:
+    case InputKind::kRotate: return c >= kGestureBegan && c <= kGestureCancelled;
+    case InputKind::kPreciseScroll: return ScrollPhase(c) <= kGestureMayBegin && ScrollMomentum(c) <= kGestureEnded;
+    default: return true;
+  }
+}
 
 }  // namespace rdacore

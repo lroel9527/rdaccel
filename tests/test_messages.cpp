@@ -46,6 +46,10 @@ std::vector<Message> SampleMessages() {
       InputEvent{InputKind::kScroll, 100, 200, 0, -3, 0, 0x100000},
       InputEvent{InputKind::kText, 0, 0, 0, 0, 0x1F600, 0},
       InputEvent{InputKind::kMagnify, 100, 200, 0, -1250, rdacore::kGestureChanged, 8},
+      InputEvent{InputKind::kPreciseScroll, 100, 200, -3, 41, rdacore::ScrollCode(0, rdacore::kGestureChanged), 0},
+      InputEvent{InputKind::kSmartMagnify, 100, 200, 0, 0, 0, 0},
+      InputEvent{InputKind::kRotate, 100, 200, 0, -1500, rdacore::kGestureEnded, 0},
+      InputEvent{InputKind::kMouseDown, 100, 200, 2, 0, rdacore::kButtonLeft, 0},  // a double click
       Feedback{42, 1000, 2000},
       LosslessData{8, true, {1, 2, 3}},
       LosslessData{9, false, {1, 2, 3}, {4, 5}},  // with a context block (1.6)
@@ -121,12 +125,40 @@ TEST(Messages, TextMustBeAUnicodeScalar) {
   }
 }
 
-TEST(Messages, APinchSaysWhereInItItIs) {
-  for (uint32_t bad : {0u, 5u, 0x1F600u}) {
+TEST(Messages, AGestureSaysWhereInItItIs) {
+  auto refused = [](InputKind kind, uint32_t code) {
     StreamParser p;
-    p.Append(Encode(InputEvent{InputKind::kMagnify, 1, 2, 0, 100, bad, 0}));
-    EXPECT_FALSE(p.Next().has_value()) << bad;
-    EXPECT_FALSE(p.error().empty()) << bad;
+    p.Append(Encode(InputEvent{kind, 1, 2, 0, 100, code, 0}));
+    return !p.Next().has_value() && !p.error().empty();
+  };
+  for (uint32_t bad : {0u, 5u, 0x1F600u}) {
+    EXPECT_TRUE(refused(InputKind::kMagnify, bad)) << bad;
+    EXPECT_TRUE(refused(InputKind::kRotate, bad)) << bad;
+  }
+  // A scroll may be a mouse's, with no phase at all, or momentum.
+  for (uint32_t good : {0u, 1u, 5u, 0x100u, 0x300u}) EXPECT_FALSE(refused(InputKind::kPreciseScroll, good)) << good;
+  for (uint32_t bad : {6u, 0x400u, 0x10000u}) EXPECT_TRUE(refused(InputKind::kPreciseScroll, bad)) << bad;
+}
+
+TEST(Messages, ACursorImageMayBeFinerThanThePicture) {
+  CursorShape s;
+  s.shape_id = 9;
+  s.width = s.height = 4;
+  s.bgra.assign(64, 7);
+  const size_t plain = Encode(s).size();
+  s.scale = 2;
+  const auto fine = Encode(s);
+  EXPECT_EQ(fine.size(), plain + 1);  // a field at the end, which older viewers skip
+  StreamParser p;
+  p.Append(fine);
+  auto m = p.Next();
+  ASSERT_TRUE(m.has_value()) << p.error();
+  EXPECT_EQ(std::get<CursorShape>(*m), s);
+  for (uint32_t bad : {0u, 5u, 1000u}) {
+    s.scale = bad;
+    StreamParser q;
+    q.Append(Encode(s));
+    EXPECT_FALSE(q.Next().has_value()) << bad;
   }
 }
 

@@ -128,6 +128,7 @@ struct CursorImage {
   int32_t hotspot_x = 0;
   int32_t hotspot_y = 0;
   std::vector<uint8_t> bgra;  // width * height * 4, premultiplied alpha
+  int32_t scale = 1;  // image pixels per host pixel: 2 only with ViewerOptions::sharp_cursor
   friend bool operator==(const CursorImage&, const CursorImage&) = default;
 };
 
@@ -159,6 +160,9 @@ enum class InputKind : uint8_t {
   kKeyUp = RDA_INPUT_KEY_UP,
   kText = RDA_INPUT_TEXT,  // code = a Unicode scalar value
   kMagnify = RDA_INPUT_MAGNIFY,  // code = RDA_GESTURE_*, delta_y in 1/RDA_MAGNIFY_ONE
+  kPreciseScroll = RDA_INPUT_PRECISE_SCROLL,  // code = RDA_SCROLL_CODE, deltas in points
+  kSmartMagnify = RDA_INPUT_SMART_MAGNIFY,
+  kRotate = RDA_INPUT_ROTATE,  // code = RDA_GESTURE_*, delta_y in 1/RDA_ROTATE_ONE degree
 };
 
 struct InputEvent {
@@ -187,6 +191,7 @@ inline constexpr uint32_t kGestureBegan = RDA_GESTURE_BEGAN;
 inline constexpr uint32_t kGestureChanged = RDA_GESTURE_CHANGED;
 inline constexpr uint32_t kGestureEnded = RDA_GESTURE_ENDED;
 inline constexpr uint32_t kGestureCancelled = RDA_GESTURE_CANCELLED;
+inline constexpr uint32_t kGestureMayBegin = RDA_GESTURE_MAY_BEGIN;
 
 // Key events carry USB HID usages (keyboard page 0x07). From native codes:
 // 0 = unknown key. To native codes: kNoKeyCode = the OS has no such key.
@@ -1020,6 +1025,7 @@ struct ViewerOptions {
   std::vector<uint8_t> encryption_key;  // 32 bytes, the host's; empty = none
   bool allow_plaintext = false;         // needed for UDP without a key
   bool audio = false;  // take the host's sound (1.13): ReadAudio() or an AudioPlayer
+  bool sharp_cursor = false;  // cursor images may be finer than the picture (3.9)
 };
 
 class Viewer {
@@ -1047,6 +1053,7 @@ class Viewer {
     c.encryption_key = options.encryption_key.empty() ? nullptr : options.encryption_key.data();
     c.allow_plaintext = options.allow_plaintext;
     c.audio = options.audio ? 1 : 0;
+    c.sharp_cursor = options.sharp_cursor ? 1 : 0;
     if (v->state_->h.on_state) {
       c.on_state = [](void* u, rda_state st, rda_status reason) {
         static_cast<State*>(u)->h.on_state(static_cast<ConnectionState>(st), reason);
@@ -1078,6 +1085,7 @@ class Viewer {
           s->cursor.height = i.height;
           s->cursor.hotspot_x = i.hotspot_x;
           s->cursor.hotspot_y = i.hotspot_y;
+          s->cursor.scale = cs->image_scale;
           s->cursor.bgra.assign(i.bgra, i.bgra + static_cast<size_t>(i.width) * i.height * 4);
           s->cursor_id = cs->image_id;
         }
@@ -1103,7 +1111,7 @@ class Viewer {
   Viewer(const Viewer&) = delete;
   Viewer& operator=(const Viewer&) = delete;
 
-  // False (with `error`) for a bad event, or kText or kMagnify to a host too old for it.
+  // False (with `error`) for a bad event, or a kind the host is too old for.
   bool SendInput(const InputEvent& ev, std::string* error = nullptr) {
     const rda_input_event c = detail::ToC(ev);
     return rda_viewer_send_input(v_, &c) == RDA_OK || detail::SetError(error);

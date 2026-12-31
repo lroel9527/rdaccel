@@ -157,6 +157,29 @@ TEST(Cursor, BothEndsForgetTheSameImages) {
   }
 }
 
+TEST(Cursor, AFinerImageSaysSo) {
+  Wire wire;
+  session::CursorSender tx(&wire);
+  tx.SetPosition(5, 5, true, 1);
+  CursorImage plain = Arrow(1), fine = plain;
+  fine.scale = 2;
+  EXPECT_NE(session::CursorImageId(plain), session::CursorImageId(fine));  // the same pixels, half the size
+  tx.SetImage(plain);
+  tx.SetImage(fine);
+  EXPECT_EQ(wire.Count(kShape), 2);
+  session::CursorReceiver rx;
+  std::vector<int32_t> scales;
+  for (auto& m : wire.msgs) {
+    if (auto* s = std::get_if<proto::CursorShape>(&m)) rx.OnShape(std::move(*s));
+    if (auto* p = std::get_if<proto::CursorPos>(&m)) {
+      CursorState cs;
+      rx.OnPos(*p, cs);
+      if (cs.image) scales.push_back(cs.image->scale);
+    }
+  }
+  EXPECT_EQ(scales, (std::vector<int32_t>{1, 2}));
+}
+
 TEST(Cursor, InvalidImagesAreIgnored) {
   Wire wire;
   session::CursorSender tx(&wire);

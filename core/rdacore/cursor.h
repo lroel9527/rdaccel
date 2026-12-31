@@ -20,6 +20,10 @@ struct CursorImage {
   // width * height * 4 bytes, rows packed. Byte order B, G, R, A with
   // premultiplied alpha (0 = transparent).
   std::vector<uint8_t> bgra;
+  // Image pixels per pixel of the picture: 1, or 2 where the host's screen is
+  // not HiDPI and the viewer asked for sharp images (ViewerOptions::
+  // sharp_cursor). Drawn at width / scale x height / scale of the picture.
+  int32_t scale = 1;
   friend bool operator==(const CursorImage&, const CursorImage&) = default;
 };
 

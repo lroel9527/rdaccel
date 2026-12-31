@@ -51,8 +51,13 @@ inline constexpr uint64_t kCapAudio = 64;
 inline constexpr uint64_t kCapInputMessages = 128;
 // Host: InputEvent kind kMagnify. 3.8.
 inline constexpr uint64_t kCapMagnify = 256;
+// Host: InputEvent kinds kPreciseScroll, kSmartMagnify and kRotate. 3.9.
+inline constexpr uint64_t kCapTrackpad = 512;
+// Viewer: draws cursor images finer than the picture (CursorShape::scale).
+// Not in kCapsAll: the application has to know of it. 3.9.
+inline constexpr uint64_t kCapSharpCursor = 1024;
 inline constexpr uint64_t kCapsAll = kCapMessages | kCapTextInput | kCapContextTiles | kCapContextTiles64 | kCapBulk |
-                                     kCapInputMessages | kCapMagnify;
+                                     kCapInputMessages | kCapMagnify | kCapTrackpad;
 
 enum class MsgType : uint8_t {
   kHello = 1,
@@ -211,6 +216,7 @@ struct CursorPos {
 };
 
 inline constexpr uint32_t kMaxCursorSize = 256;  // pixels per side
+inline constexpr uint32_t kMaxCursorScale = 4;
 
 struct CursorShape {
   uint64_t shape_id = 0;
@@ -220,6 +226,9 @@ struct CursorShape {
   uint32_t height = 0;
   // width * height * 4 bytes, alpha premultiplied. Deflated on the wire.
   std::vector<uint8_t> bgra;
+  // Image pixels per pixel of the picture (3.9; sent when not 1, and only to
+  // a viewer with kCapSharpCursor).
+  uint32_t scale = 1;
   friend bool operator==(const CursorShape&, const CursorShape&) = default;
 };
 

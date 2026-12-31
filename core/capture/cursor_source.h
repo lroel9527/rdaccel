@@ -32,6 +32,9 @@ class ICursorSource {
   // Called from one thread at a time, at the polling rate. Fills `image`
   // only when it changed since the previous call (and on the first call).
   virtual bool Poll(CursorSample& out) = 0;
+  // Images at this many pixels per unit or more, also on a screen with fewer
+  // (from the next image on). Same thread as Poll.
+  virtual void SetMinImageScale(double scale) { (void)scale; }
 };
 
 }  // namespace rdacore::capture

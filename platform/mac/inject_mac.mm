@@ -75,31 +75,85 @@ void DeclareUserActivity() {
 
 }  // namespace
 
-// A pinch as a trackpad makes it. CoreGraphics has no public call for one:
-// the event type and fields are those of its own gesture events, found by
-// reading events back. AppKit makes an NSEventTypeMagnify of it
-// (tests/test_inject_mac.mm).
-CGEventRef CreatePinchEvent(const InputEvent& ev) {
-  constexpr auto kGestureEvent = static_cast<CGEventType>(29);
-  constexpr auto kHidType = static_cast<CGEventField>(110);
-  constexpr auto kZoomValue = static_cast<CGEventField>(113);
-  constexpr auto kPhase = static_cast<CGEventField>(132);
-  constexpr int64_t kHidZoom = 8;  // kIOHIDEventTypeZoom
-  int64_t phase = 0;               // kCGSGesturePhase*
-  switch (ev.code) {
-    case kGestureBegan: phase = 1; break;
-    case kGestureChanged: phase = 2; break;
-    case kGestureEnded: phase = 4; break;
-    case kGestureCancelled: phase = 8; break;
+namespace {
+
+// Gestures as a trackpad makes them. CoreGraphics has no public call for
+// them: the event type and fields are those of its own gesture events, found
+// by reading events back. AppKit makes the public events of them
+// (NSEventTypeMagnify and so on: tests/test_inject_mac.mm).
+constexpr auto kGestureEvent = static_cast<CGEventType>(29);
+constexpr auto kHidType = static_cast<CGEventField>(110);   // which gesture (kHid*)
+constexpr auto kHidValue = static_cast<CGEventField>(113);  // how much of it
+constexpr auto kHidScrollX = static_cast<CGEventField>(116);
+constexpr auto kHidScrollY = static_cast<CGEventField>(119);
+constexpr auto kHidPhase = static_cast<CGEventField>(132);  // CGGesturePhase
+constexpr int64_t kHidRotation = 5, kHidScroll = 6, kHidZoom = 8, kHidZoomToggle = 22;  // kIOHIDEventType*
+
+// CGGesturePhase and CGScrollPhase have the same values.
+int64_t PhaseOf(uint32_t code) {
+  switch (code) {
+    case kGestureBegan: return kCGGesturePhaseBegan;
+    case kGestureChanged: return kCGGesturePhaseChanged;
+    case kGestureEnded: return kCGGesturePhaseEnded;
+    case kGestureCancelled: return kCGGesturePhaseCancelled;
+    case kGestureMayBegin: return kCGGesturePhaseMayBegin;
   }
+  return kCGGesturePhaseNone;
+}
+
+CGEventRef Gesture(int64_t hid_type, uint32_t phase, uint32_t modifiers) {
   CGEventRef e = CGEventCreate(nullptr);
   if (!e) return nullptr;
   CGEventSetType(e, kGestureEvent);
-  CGEventSetIntegerValueField(e, kHidType, kHidZoom);
-  CGEventSetIntegerValueField(e, kPhase, phase);
-  CGEventSetDoubleValueField(e, kZoomValue, static_cast<double>(ev.delta_y) / kMagnifyOne);
+  CGEventSetIntegerValueField(e, kHidType, hid_type);
+  CGEventSetIntegerValueField(e, kHidPhase, PhaseOf(phase));
+  CGEventSetFlags(e, Flags(modifiers));
+  return e;
+}
+
+}  // namespace
+
+CGEventRef CreateGestureEvent(const InputEvent& ev) {
+  if (ev.kind == InputKind::kSmartMagnify) return Gesture(kHidZoomToggle, 0, ev.modifiers);
+  const bool turn = ev.kind == InputKind::kRotate;
+  CGEventRef e = Gesture(turn ? kHidRotation : kHidZoom, ev.code, ev.modifiers);
+  if (e) CGEventSetDoubleValueField(e, kHidValue, static_cast<double>(ev.delta_y) / (turn ? kRotateOne : kMagnifyOne));
+  return e;
+}
+
+// (CGEvent's wheel 2 is positive left, ours right.)
+CGEventRef CreateScrollEvent(const InputEvent& ev) {
+  CGEventRef e = CGEventCreateScrollWheelEvent2(nullptr, kCGScrollEventUnitPixel, 2, ev.delta_y, -ev.delta_x, 0);
+  if (!e) return nullptr;
+  int64_t momentum = kCGMomentumScrollPhaseNone;
+  switch (ScrollMomentum(ev.code)) {
+    case kGestureBegan: momentum = kCGMomentumScrollPhaseBegin; break;
+    case kGestureChanged: momentum = kCGMomentumScrollPhaseContinue; break;
+    case kGestureEnded: momentum = kCGMomentumScrollPhaseEnd; break;
+  }
+  CGEventSetIntegerValueField(e, kCGScrollWheelEventScrollPhase, PhaseOf(ScrollPhase(ev.code)));
+  CGEventSetIntegerValueField(e, kCGScrollWheelEventMomentumPhase, momentum);
   CGEventSetFlags(e, Flags(ev.modifiers));
   return e;
+}
+
+CGEventRef CreateScrollGestureEvent(const InputEvent& ev) {
+  if (ScrollPhase(ev.code) == 0) return nullptr;
+  CGEventRef e = Gesture(kHidScroll, ScrollPhase(ev.code), ev.modifiers);
+  if (!e) return nullptr;
+  CGEventSetDoubleValueField(e, kHidScrollX, -ev.delta_x);
+  CGEventSetDoubleValueField(e, kHidScrollY, ev.delta_y);
+  return e;
+}
+
+int64_t ClickCounter::Press(int button, CGPoint at, int32_t told, Clock::time_point now) {
+  const bool again = button == button_ && now - when_ < std::chrono::milliseconds(500) &&
+                     std::abs(at.x - where_.x) < 4 && std::abs(at.y - where_.y) < 4;
+  count_ = told > 0 ? told : again ? count_ + 1 : 1;
+  button_ = button;
+  when_ = now;
+  where_ = at;
+  return count_;
 }
 
 namespace {
@@ -265,15 +319,13 @@ class MacInjector final : public IInputInjector {
     for (int b = 0; b < 5; ++b) {
       if (held_ & (1u << b)) Post(MouseEvent(false, b, last_));
     }
-    // And a pinch it was in the middle of: the application under it waits
-    // for the end.
-    if (pinching_) {
-      InputEvent end;
-      end.kind = InputKind::kMagnify;
-      end.code = kGestureCancelled;
-      CGEventRef e = CreatePinchEvent(end);
-      if (e) CGEventSetLocation(e, last_);
-      Post(e);
+    // And end the gesture it was in the middle of: the application under it
+    // waits for that.
+    if (open_.kind != InputKind::kMouseMove) {
+      const bool momentum = open_.kind == InputKind::kPreciseScroll && ScrollMomentum(open_.code) != 0;
+      open_.code = momentum ? ScrollCode(0, kGestureEnded) : kGestureCancelled;
+      open_.delta_x = open_.delta_y = 0;
+      PostGesture(open_);
     }
     if (ime_->switched()) RunOnMain([ime = ime_] { ime->Restore(); }, kMainTimeoutMs);
   }
@@ -309,7 +361,7 @@ class MacInjector final : public IInputInjector {
         }
         const bool down = ev.kind == InputKind::kMouseDown;
         last_ = Point(ev.x, ev.y);
-        if (down) CountClick(b);
+        if (down) clicks_.Press(b, last_, ev.delta_x, ClickCounter::Clock::now());
         CGEventRef e = MouseEvent(down, b, last_);
         if (e) CGEventSetFlags(e, Flags(ev.modifiers));
         Post(e);
@@ -331,14 +383,13 @@ class MacInjector final : public IInputInjector {
         Post(e);
         return true;
       }
-      case InputKind::kMagnify: {
-        last_ = Point(ev.x, ev.y);
-        CGEventRef e = CreatePinchEvent(ev);
-        if (e) CGEventSetLocation(e, last_);
-        Post(e);
-        pinching_ = ev.code == kGestureBegan || ev.code == kGestureChanged;
+      case InputKind::kMagnify:
+      case InputKind::kSmartMagnify:
+      case InputKind::kRotate:
+      case InputKind::kPreciseScroll:
+        PostGesture(ev);
+        NoteOpen(ev);
         return true;
-      }
       case InputKind::kKeyDown:
       case InputKind::kKeyUp: {
         if (ev.kind == InputKind::kKeyDown && ime_->switched() &&
@@ -431,6 +482,32 @@ class MacInjector final : public IInputInjector {
 
  private:
   static constexpr int kMainTimeoutMs = 200;
+
+  void PostGesture(const InputEvent& ev) {
+    const CGPoint at = Point(ev.x, ev.y);
+    auto post = [&](CGEventRef e) {
+      if (e) CGEventSetLocation(e, at);
+      Post(e);
+    };
+    if (ev.kind != InputKind::kPreciseScroll) return post(CreateGestureEvent(ev));
+    post(CreateScrollGestureEvent(ev));
+    post(CreateScrollEvent(ev));
+  }
+
+  // Remembers a gesture that has begun and not ended.
+  void NoteOpen(const InputEvent& ev) {
+    const bool scroll = ev.kind == InputKind::kPreciseScroll;
+    const uint32_t phase = scroll && ScrollMomentum(ev.code) ? ScrollMomentum(ev.code)
+                           : scroll                          ? ScrollPhase(ev.code)
+                                                             : ev.code;
+    const bool open = ev.kind != InputKind::kSmartMagnify &&
+                      (phase == kGestureBegan || phase == kGestureChanged || phase == kGestureMayBegin);
+    if (open) {
+      open_ = ev;
+    } else if (open_.kind == ev.kind) {
+      open_ = InputEvent{};
+    }
+  }
   std::atomic<bool> text_leaves_{true};
   static constexpr auto kTextIdle = std::chrono::seconds(1);
 
@@ -476,20 +553,9 @@ class MacInjector final : public IInputInjector {
     CGEventRef e = CGEventCreateMouseEvent(nullptr, type, at, static_cast<CGMouseButton>(b));
     if (e) {
       CGEventSetIntegerValueField(e, kCGMouseEventButtonNumber, b);
-      CGEventSetIntegerValueField(e, kCGMouseEventClickState, clicks_);
+      CGEventSetIntegerValueField(e, kCGMouseEventClickState, clicks_.count());
     }
     return e;
-  }
-
-  // Double and triple clicks: macOS counts them from the click state field.
-  void CountClick(int b) {
-    const auto now = std::chrono::steady_clock::now();
-    const bool again = b == last_button_ && now - last_click_ < std::chrono::milliseconds(500) &&
-                       std::abs(last_.x - click_at_.x) < 4 && std::abs(last_.y - click_at_.y) < 4;
-    clicks_ = again ? clicks_ + 1 : 1;
-    last_button_ = b;
-    last_click_ = now;
-    click_at_ = last_;
   }
 
   std::mutex mu_;
@@ -500,11 +566,8 @@ class MacInjector final : public IInputInjector {
   int32_t src_w_ = 1, src_h_ = 1;
   CGPoint last_ = CGPointZero;
   uint32_t held_ = 0;  // bit per CGMouseButton
-  bool pinching_ = false;  // between a pinch's began and its end
-  int64_t clicks_ = 1;
-  int last_button_ = -1;
-  std::chrono::steady_clock::time_point last_click_{};
-  CGPoint click_at_ = CGPointZero;
+  InputEvent open_;        // the last event of a gesture still going on (kMouseMove: none is)
+  ClickCounter clicks_;
 };
 
 }  // namespace

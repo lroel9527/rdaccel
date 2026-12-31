@@ -117,6 +117,28 @@ TEST(PlatformCursor, ReadsTheSystemCursor) {
               s.screen_height, any_image ? "read" : "not available");
 }
 
+// The pointer for a viewer on a HiDPI screen, also of a screen that is not.
+TEST(PlatformCursor, ReadsTheSystemCursorFinerWhenAsked) {
+  std::string err;
+  auto src = platform::CreateCursorSource(0, &err);
+  if (!src) GTEST_SKIP() << "no cursor source: " << err;
+  auto read = [&](capture::CursorSample& s) {
+    for (int i = 0; i < 8; ++i) {
+      if (src->Poll(s) && s.image_changed) return true;
+    }
+    return false;
+  };
+  capture::CursorSample plain, fine;
+  if (!read(plain)) GTEST_SKIP() << "no cursor image here";
+  if (plain.image_scale != 1) GTEST_SKIP() << "the display is HiDPI: its images are fine already";
+  src->SetMinImageScale(2);
+  ASSERT_TRUE(read(fine));  // at once, though the pointer is the same
+  EXPECT_EQ(fine.image_scale, 2);
+  EXPECT_NEAR(fine.image.width, plain.image.width * 2, 2);
+  EXPECT_NEAR(fine.image.height, plain.image.height * 2, 2);
+  EXPECT_NEAR(fine.image.hotspot_x, plain.image.hotspot_x * 2, 2);
+}
+
 TEST(PlatformDisplays, ListsThePrimaryDisplayFirst) {
   std::vector<capture::DisplayInfo> d;
   std::string err;
@@ -153,7 +175,7 @@ TEST(Viewer, SendsAnOlderHostOnlyWhatItTakes) {
   auto viewer = Viewer::Create(std::move(viewer_end), {}, &err);
   ASSERT_TRUE(viewer) << err;
   proto::Welcome w;
-  w.caps = proto::kCapsAll & ~proto::kCapMagnify;  // what a 3.7 host sends
+  w.caps = proto::kCapsAll & ~(proto::kCapMagnify | proto::kCapTrackpad);  // what a 3.7 host sends
   host_end->Send(Channel::kControl, proto::Encode(w));
   for (int i = 0; i < 1000 && viewer->state() != ConnectionState::kConnected; ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -162,6 +184,11 @@ TEST(Viewer, SendsAnOlderHostOnlyWhatItTakes) {
   InputEvent pinch{InputKind::kMagnify, 1, 2, 0, 1000, kGestureChanged, 0};
   EXPECT_FALSE(viewer->SendInput(pinch, &err));
   EXPECT_NE(err.find("older version"), std::string::npos) << err;
+  for (InputKind kind : {InputKind::kPreciseScroll, InputKind::kSmartMagnify, InputKind::kRotate}) {
+    err.clear();
+    EXPECT_FALSE(viewer->SendInput({kind, 1, 2, 0, 9, kGestureChanged, 0}, &err));
+    EXPECT_NE(err.find("older version"), std::string::npos) << err;
+  }
   const InputEvent scroll{InputKind::kScroll, 1, 2, 0, 3, 0, 0};
   EXPECT_TRUE(viewer->SendInput(scroll, &err)) << err;
   for (int i = 0; i < 1000; ++i) {

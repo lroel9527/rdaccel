@@ -80,6 +80,10 @@ struct ViewerOptions {
   // Take the host's sound (1.13): only where the transport carries
   // datagrams; read it with ReadAudio().
   bool audio = false;
+  // Cursor images may be finer than the picture (CursorImage::scale): for an
+  // application that draws a picture of a screen that is not HiDPI on one
+  // that is (3.9).
+  bool sharp_cursor = false;
 };
 
 class Viewer {
@@ -97,8 +101,8 @@ class Viewer {
   Viewer& operator=(const Viewer&) = delete;
 
   // Dropped unless connected (the host ignores a viewer it has not accepted).
-  // False (with `error`) for a kText or kMagnify event when the host is too
-  // old to take it; nothing is sent then.
+  // False (with `error`) for an event of a kind the host is too old to take
+  // (kText, kMagnify and later); nothing is sent then.
   bool SendInput(const InputEvent& ev, std::string* error = nullptr);
 
   // Reliable, ordered application message to the host (see Host::SendMessage).

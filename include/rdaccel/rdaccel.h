@@ -43,7 +43,7 @@ extern "C" {
 /* ---- version ------------------------------------------------------------ */
 
 #define RDA_VERSION_MAJOR 3
-#define RDA_VERSION_MINOR 8
+#define RDA_VERSION_MINOR 9
 #define RDA_VERSION_PATCH 0
 /* "rc1" and so on for a pre-release, "" for a release. rda_version() does
  * not include it; rda_version_string() does ("1.0.0-rc1"). */
@@ -131,6 +131,8 @@ typedef struct rda_cursor_state {
   uint64_t image_id; /* changes exactly when the image does; 0 = none yet */
   int32_t image_changed;
   const rda_cursor_image* image; /* valid during the callback; NULL if image_id == 0 */
+  int32_t image_scale; /* 3.9. The image's pixels (its hotspot's too) per host
+                          pixel: 1, or 2 with rda_viewer_config.sharp_cursor */
 } rda_cursor_state;
 
 /* Alpha-blends `c` with its hotspot at (x, y) into a BGRA picture. */
@@ -180,13 +182,28 @@ typedef enum rda_input_kind {
    * of RDA_GESTURE_*, x and y where the pointer is. A pinch is one BEGAN, any
    * number of CHANGED, then ENDED or CANCELLED. rda_viewer_send_input()
    * returns RDA_ERR_UNSUPPORTED when the host is older than 3.8. */
-  RDA_INPUT_MAGNIFY = 8
+  RDA_INPUT_MAGNIFY = 8,
+  /* 3.9; a host older than that: as RDA_INPUT_MAGNIFY.
+   * Two fingers moving on a trackpad, or a mouse as precise: delta_x and
+   * delta_y in points (signs as RDA_INPUT_SCROLL), code RDA_SCROLL_CODE(fingers,
+   * momentum): RDA_GESTURE_* of the fingers, or of the momentum the movement
+   * goes on with after they have left (BEGAN, CHANGED, ENDED); 0 = none.
+   * RDA_INPUT_SCROLL is for wheels, which turn in notches. */
+  RDA_INPUT_PRECISE_SCROLL = 9,
+  /* A double tap with two fingers: zoom to what is under the pointer. */
+  RDA_INPUT_SMART_MAGNIFY = 10,
+  /* Two fingers turning: delta_y in 1/RDA_ROTATE_ONE degree,
+   * counterclockwise; code as RDA_INPUT_MAGNIFY. */
+  RDA_INPUT_ROTATE = 11
 } rda_input_kind;
 
 #define RDA_GESTURE_BEGAN 1
 #define RDA_GESTURE_CHANGED 2
 #define RDA_GESTURE_ENDED 3
 #define RDA_GESTURE_CANCELLED 4
+#define RDA_GESTURE_MAY_BEGIN 5 /* RDA_INPUT_PRECISE_SCROLL: the fingers rest, nothing moves yet */
+#define RDA_SCROLL_CODE(fingers, momentum) ((uint32_t)(fingers) | (uint32_t)(momentum) << 8)
+#define RDA_ROTATE_ONE 1000 /* one degree */
 #define RDA_MAGNIFY_ONE 100000 /* the scale grows by its own size: twice as large */
 
 /* A viewer-side input event, delivered to the host. The library carries it;
@@ -196,11 +213,16 @@ typedef struct rda_input_event {
   rda_input_kind kind;
   int32_t x, y;             /* host pixels (mouse events) */
   int32_t delta_x, delta_y; /* scroll, in wheel lines: y > 0 up, x > 0 right;
-                               delta_y also the change of a pinch */
+                               delta_y also the change of a pinch or a
+                               rotation. Mouse buttons (3.9): delta_x is which
+                               click in a row this is, by the viewer's count
+                               (2: the second of a double click); 0: it does
+                               not say, and the injector counts */
   uint32_t code;            /* RDA_BUTTON_* for mouse events; for keys a USB
                                HID usage (keyboard page 0x07), see below;
                                for RDA_INPUT_TEXT a Unicode scalar value,
-                               for RDA_INPUT_MAGNIFY a RDA_GESTURE_* */
+                               for gestures a RDA_GESTURE_* or
+                               RDA_SCROLL_CODE */
   uint32_t modifiers;       /* RDA_MOD_* bits held during the event */
 } rda_input_event;
 
@@ -708,6 +730,10 @@ typedef struct rda_viewer_config {
    * (UDP, simulated networks, pipes; not a custom transport). Read it
    * with rda_viewer_read_audio() or play it with rda_audio_player_create(). */
   int32_t audio; /* 0 */
+  /* 3.9. 1: cursor images may be finer than the picture
+   * (rda_cursor_state.image_scale): for drawing the picture of a screen that
+   * is not HiDPI on one that is. */
+  int32_t sharp_cursor; /* 0 */
 } rda_viewer_config;
 
 typedef struct rda_viewer_stats {

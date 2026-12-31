@@ -1,6 +1,6 @@
 // The macOS cursor: CGEventGetLocation for the position (global points) and
 // [NSCursor currentSystemCursor] for the image, rendered at the
-// captured display's backing scale. The image is re-read every few polls and only
+// captured display's backing scale (or finer, SetMinImageScale). The image is re-read every few polls and only
 // reported when its pixels differ.
 
 #import <AppKit/AppKit.h>
@@ -68,7 +68,7 @@ class MacCursorSource final : public capture::ICursorSource {
     out.screen_width = b.size.width;
     out.screen_height = b.size.height;
     // RenderCursor draws at this scale.
-    if (polls_ % kImageEvery == 0) scale_ = MacDisplayScale(display_);
+    if (polls_ % kImageEvery == 0) scale_ = std::max(MacDisplayScale(display_), min_scale_);
     out.image_scale = scale_;
     out.visible = out.x >= 0 && out.y >= 0 && out.x < b.size.width && out.y < b.size.height;
     out.image_changed = false;
@@ -83,9 +83,11 @@ class MacCursorSource final : public capture::ICursorSource {
     return true;
   }
 
+  void SetMinImageScale(double scale) override { min_scale_ = scale; }
+
  private:
   CGDirectDisplayID display_;
-  double scale_ = 1;
+  double scale_ = 1, min_scale_ = 1;
   uint64_t polls_ = 0;
   CursorImage last_;
 };

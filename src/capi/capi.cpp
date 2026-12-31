@@ -145,9 +145,9 @@ rda_input_event ToC(const rdacore::InputEvent& e) {
 }
 
 bool FromC(const rda_input_event& e, rdacore::InputEvent& o) {
-  if (e.kind < RDA_INPUT_MOUSE_MOVE || e.kind > RDA_INPUT_MAGNIFY) return false;
+  if (e.kind < RDA_INPUT_MOUSE_MOVE || e.kind > RDA_INPUT_ROTATE) return false;
   if (e.kind == RDA_INPUT_TEXT && !rdacore::IsUnicodeScalar(e.code)) return false;
-  if (e.kind == RDA_INPUT_MAGNIFY && !rdacore::IsGesturePhase(e.code)) return false;
+  if (!rdacore::IsGestureCode(static_cast<rdacore::InputKind>(e.kind), e.code)) return false;
   o.kind = static_cast<rdacore::InputKind>(e.kind);
   o.x = e.x;
   o.y = e.y;
@@ -1173,6 +1173,7 @@ rda_status rda_viewer_create(rda_transport* transport, const rda_viewer_config* 
   rdacore::ViewerOptions opts;
   opts.peer_timeout_ms = c.peer_timeout_ms;
   opts.audio = c.audio != 0;  // 0 for a caller whose struct ends before it
+  opts.sharp_cursor = c.sharp_cursor != 0;
   if (auto err = TakeKey(c.encryption_key, c.allow_plaintext, owned.get(), opts.encryption_key); !err.empty()) {
     return Fail(RDA_ERR_INVALID_ARG, err);
   }
@@ -1215,6 +1216,7 @@ rda_status rda_viewer_create(rda_transport* transport, const rda_viewer_config* 
       cs.time_us = s.time_us;
       cs.image_id = s.image_id;
       cs.image_changed = s.image_changed;
+      cs.image_scale = s.image ? s.image->scale : 1;
       if (s.image) {
         img = {s.image->width, s.image->height, s.image->hotspot_x, s.image->hotspot_y, s.image->bgra.data()};
         cs.image = &img;

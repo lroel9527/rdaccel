@@ -134,6 +134,7 @@ MsgType Write(ByteWriter& w, const CursorShape& m) {
   if (compress2(z.data(), &n, m.bgra.data(), static_cast<uLong>(m.bgra.size()), 6) != Z_OK) n = 0;
   z.resize(n);
   w.blob(z);
+  if (m.scale != 1) w.varint(m.scale);
   return MsgType::kCursorShape;
 }
 
@@ -302,6 +303,7 @@ std::optional<Message> ReadCursorShape(ByteReader& r) {
       n != m.bgra.size()) {
     return std::nullopt;
   }
+  if (r.remaining() > 0 && (!r.varint32(m.scale) || m.scale < 1 || m.scale > kMaxCursorScale)) return std::nullopt;
   return m;
 }
 
@@ -313,14 +315,14 @@ std::optional<Message> ReadInputEvent(ByteReader& r, bool& unknown_kind) {
     return std::nullopt;
   }
   if (kind < static_cast<uint8_t>(InputKind::kMouseMove) ||
-      kind > static_cast<uint8_t>(InputKind::kMagnify)) {
+      kind > static_cast<uint8_t>(InputKind::kRotate)) {
     // A kind from a later version: the caller skips the message.
     unknown_kind = true;
     return std::nullopt;
   }
   m.kind = static_cast<InputKind>(kind);
   if (m.kind == InputKind::kText && !IsUnicodeScalar(m.code)) return std::nullopt;
-  if (m.kind == InputKind::kMagnify && !rdacore::IsGesturePhase(m.code)) return std::nullopt;
+  if (!rdacore::IsGestureCode(m.kind, m.code)) return std::nullopt;
   return m;
 }
 

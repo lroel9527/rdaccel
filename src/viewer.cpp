@@ -103,6 +103,7 @@ std::unique_ptr<Viewer> Viewer::Create(std::unique_ptr<Transport> transport,
     session::LinkOptions lo;
     lo.peer_timeout_ms = options.peer_timeout_ms;
     lo.auth_token = std::move(options.auth_token);
+    if (options.sharp_cursor) lo.extra_caps |= proto::kCapSharpCursor;
     impl->link = std::make_unique<session::Link>(session::Link::Role::kViewer, impl->transport.get(),
                                                  std::move(lo), std::move(h));
     session::Link* link = impl->link.get();
@@ -134,8 +135,11 @@ bool Viewer::SendInput(const InputEvent& ev, std::string* error) {
     if (error) *error = "the host does not take text input (older version)";
     return false;
   }
-  if (ev.kind == InputKind::kMagnify && impl_->link && !(impl_->link->peer_caps() & proto::kCapMagnify)) {
-    if (error) *error = "the host does not take pinches (older version)";
+  const uint64_t needs = ev.kind == InputKind::kMagnify   ? proto::kCapMagnify
+                         : ev.kind > InputKind::kMagnify ? proto::kCapTrackpad
+                                                         : 0;
+  if (needs && impl_->link && !(impl_->link->peer_caps() & needs)) {
+    if (error) *error = "the host does not take trackpad gestures (older version)";
     return false;
   }
   impl_->session->SendInput(ev);

@@ -138,9 +138,14 @@ struct Host::Impl {
     capture::CursorSample s;
     CursorImage original;      // as the source reported it
     double sent_factor = 0;    // scale of the image last sent (0 = none sent)
+    bool sharp = false;        // the viewer draws images finer than the picture
     while (cursor_running) {
       next += text_mode ? text_period : full_period;
       std::this_thread::sleep_until(next);
+      if (const bool want = (CurrentLink()->peer_caps() & proto::kCapSharpCursor) != 0; want != sharp) {
+        sharp = want;
+        src->SetMinImageScale(sharp ? 2 : 1);
+      }
       if (!src->Poll(s)) continue;
       const int32_t w = frame_w, h = frame_h;
       if (s.image_changed) {
@@ -152,8 +157,17 @@ struct Host::Impl {
       // captured at 1080p gets a cursor of the matching, smaller size).
       const double factor = w / (s.screen_width * std::max(s.image_scale, 0.01));
       if (original.width > 0 && std::abs(factor - sent_factor) > 1e-3) {
-        cursor->SetImage(std::abs(factor - 1) < 0.02 ? original
-                                                     : session::ScaleCursorImage(original, factor));
+        if (sharp && std::abs(factor - 0.5) < 0.01) {
+          // A screen that is not HiDPI, drawn on one that is: the pointer as
+          // sharp as there. Each image goes once, so this costs next to
+          // nothing.
+          CursorImage fine = original;
+          fine.scale = 2;
+          cursor->SetImage(fine);
+        } else {
+          cursor->SetImage(std::abs(factor - 1) < 0.02 ? original
+                                                       : session::ScaleCursorImage(original, factor));
+        }
         sent_factor = factor;
       }
       const auto x = static_cast<int32_t>(std::lround(s.x * w / s.screen_width));
@@ -263,7 +277,7 @@ struct Host::Impl {
   void NoteInput(const proto::InputEvent& in) {
     if (in.kind == InputKind::kMouseDown) ++buttons_down;
     if (in.kind == InputKind::kMouseUp && buttons_down > 0) --buttons_down;
-    if (in.kind == InputKind::kMouseUp || in.kind == InputKind::kScroll || in.kind == InputKind::kMagnify) {
+    if (in.kind == InputKind::kMouseUp || in.kind == InputKind::kScroll || in.kind >= InputKind::kMagnify) {
       hands_on_us = capture::MonotonicMicros();
     }
   }
@@ -936,7 +950,12 @@ void Host::SetCursor(int32_t x, int32_t y, bool visible, uint64_t time_us) {
   impl_->cursor->SetPosition(x, y, visible, time_us ? time_us : capture::MonotonicMicros());
 }
 
-void Host::SetCursorImage(const CursorImage& image) { impl_->cursor->SetImage(image); }
+void Host::SetCursorImage(const CursorImage& image) {
+  if (image.scale == 1) return impl_->cursor->SetImage(image);
+  CursorImage plain = image;  // finer images are the host's own doing: not every viewer takes them
+  plain.scale = 1;
+  impl_->cursor->SetImage(plain);
+}
 
 void Host::StopScreenCapture() {
   if (impl_->cursor_thread.joinable()) {

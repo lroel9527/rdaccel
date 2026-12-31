@@ -51,6 +51,7 @@ uint64_t CursorImageId(const CursorImage& img) {
   mix(static_cast<uint32_t>(img.height));
   mix(static_cast<uint32_t>(img.hotspot_x));
   mix(static_cast<uint32_t>(img.hotspot_y));
+  if (img.scale != 1) mix(static_cast<uint32_t>(img.scale));
   for (uint8_t b : img.bgra) {
     h ^= b;
     h *= 0x100000001b3ull;
@@ -95,6 +96,7 @@ void CursorSender::SetImage(const CursorImage& img) {
   shape_.width = static_cast<uint32_t>(img.width);
   shape_.height = static_cast<uint32_t>(img.height);
   shape_.bgra = img.bgra;
+  shape_.scale = static_cast<uint32_t>(std::clamp<int32_t>(img.scale, 1, proto::kMaxCursorScale));
   if (std::find(sent_.begin(), sent_.end(), id) == sent_.end()) {
     ++stats_.images;
     SendLocked(shape_);
@@ -137,6 +139,7 @@ void CursorReceiver::OnShape(proto::CursorShape&& s) {
   img.hotspot_x = s.hotspot_x;
   img.hotspot_y = s.hotspot_y;
   img.bgra = std::move(s.bgra);
+  img.scale = static_cast<int32_t>(s.scale);
 }
 
 void CursorReceiver::OnPos(const proto::CursorPos& p, CursorState& out) {
