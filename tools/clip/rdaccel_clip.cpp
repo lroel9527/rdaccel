@@ -1139,6 +1139,33 @@ int Eval(const Args& args) {
         }
       }
     }
+    // Detail whatever is behind it: the text rule wants a background of one
+    // value, so text on a menu bar or a toolbar is not in any figure above
+    // (3.1 to 3.6.5 reported 97 to 99% of the text sharp with the menu bar
+    // soft). Cells with a dozen steps of over 24 levels between neighbours.
+    uint64_t detail = 0, detail_soft = 0;
+    for (int32_t cy = 0; cy < rows; ++cy) {
+      for (int32_t cx = 0; cx < cols; ++cx) {
+        const Rect r = cell_rect(cx, cy);
+        int steps = 0;
+        double se = 0;
+        for (int32_t y = r.y; y < r.bottom(); ++y) {
+          for (int32_t x = r.x; x < r.right(); ++x) {
+            const uint8_t* s = screen.data() + (static_cast<size_t>(y) * W + x) * 4;
+            const uint8_t* v = shown.data() + (static_cast<size_t>(y) * W + x) * 4;
+            for (int c = 0; c < 3; ++c) se += (s[c] - v[c]) * (s[c] - v[c]);
+            const int here = tile::Luminance(s);
+            steps += x + 1 < r.right() && std::abs(here - tile::Luminance(s + 4)) > 24;
+            steps += y + 1 < r.bottom() && std::abs(here - tile::Luminance(s + static_cast<size_t>(W) * 4)) > 24;
+          }
+        }
+        if (steps < 12) continue;
+        ++detail;
+        detail_soft += se > 3.0 * r.w * r.h * 255 * 255 / std::pow(10.0, 3.8);
+      }
+    }
+    std::printf("  audit: cells with detail at the end, text or not: %llu, below 38 dB %llu\n",
+                static_cast<unsigned long long>(detail), static_cast<unsigned long long>(detail_soft));
     std::printf("  audit: %llu cells turned bad during the clip, %llu at the end | cells below 25 dB at the end: %llu (below 20: "
                 "%llu), whatever the host's account | text cells at video quality at the end: %llu "
                 "(%llu of them finished, nothing owed) | work pending at the end: %s\n",
