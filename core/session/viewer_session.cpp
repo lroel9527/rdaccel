@@ -4,13 +4,13 @@
 #include <cstring>
 
 #include "capture/capturer.h"
+#include "log/log.h"
 
 namespace rdacore::session {
 
 ViewerSession::ViewerSession(transport::ITransport* transport,
                              std::unique_ptr<codec::IHevcDecoder> decoder)
-    : decoder_(std::move(decoder)) {
-  if (decoder_) decoder_name_ = decoder_->name();
+    : decoder_(std::move(decoder)), decoder_name_(decoder_ ? decoder_->name() : std::string()) {
   if (transport) Attach(transport);
 }
 
@@ -97,8 +97,16 @@ void ViewerSession::OnReceive(transport::Channel ch, std::span<const uint8_t> by
 
 void ViewerSession::DecodeLoop() {
   std::unique_lock<std::mutex> lock(q_mu_);
+  const auto ready = [&] { return stop_ || !queue_.empty(); };
   for (;;) {
-    q_cv_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+    if (!refresh_failed_) {
+      q_cv_.wait(lock, ready);
+    } else if (!q_cv_.wait_for(lock, std::chrono::microseconds(kRefreshPauseUs), ready)) {
+      lock.unlock();
+      AskForRefresh();
+      lock.lock();
+      continue;
+    }
     if (stop_) return;
     auto [ch, bytes] = std::move(queue_.front());
     queue_.pop_front();
@@ -165,6 +173,19 @@ void CopyRegion(const tile::ImageView& src, Rect r, uint8_t* dst, int32_t dst_st
   }
 }
 
+// Decodes one picture. False, with `why`, also when the decoder reports no
+// error and nothing comes out.
+bool DecodePicture(codec::IHevcDecoder& decoder, const proto::VideoData& v, uint64_t capture_time, std::string& why,
+                   const codec::DecodedFrameFn& on_frame) {
+  bool shown = false;
+  const bool ok = decoder.Decode(v.parameter_sets, v.nal_data, capture_time, [&](const tile::ImageView& img, uint64_t t) {
+    shown = true;
+    on_frame(img, t);
+  });
+  if (!ok || !shown) why = ok ? "no picture came out" : decoder.last_error();
+  return ok && shown;
+}
+
 }  // namespace
 
 void ViewerSession::Handle(proto::Message&& m) {
@@ -228,6 +249,7 @@ void ViewerSession::Handle(proto::Message&& m) {
   const uint64_t frame_id = begin_->frame_id;
   const uint64_t capture_time = begin_->capture_time_us;
   bool ok = true;
+  std::string why;  // what a decoder failed for
   bool full = false;
   std::vector<Rect> changed;
 
@@ -282,9 +304,11 @@ void ViewerSession::Handle(proto::Message&& m) {
   }
   const proto::VideoData* video =
       !videos_.empty() && videos_.front().stream == 0 ? &videos_.front() : nullptr;
+  const bool refresh = video && video->keyframe && video->regions.empty();
   if (ok && video) {
     // Parameter sets come with keyframes only; decoders keep them as state.
-    ok = decoder_->Decode(video->parameter_sets, video->nal_data, capture_time,
+    const auto decode = [&] {
+      return decoder_ && DecodePicture(*decoder_, *video, capture_time, why,
                           [&](const tile::ImageView& img, uint64_t) {
                             if (screen_.empty()) EnsureScreen(img.width, img.height);
                             const int32_t stride = width_ * 4;
@@ -301,11 +325,19 @@ void ViewerSession::Handle(proto::Message&& m) {
                             }
                             if (full) have_keyframe_ = true;
                           });
+    };
+    ok = decode();
+    // macOS decodes in another process, and once that has died a decoder
+    // fails for good, with keyframes too. A new one can start at any.
+    if (!ok && video->keyframe && decoder_factory_) {
+      decoder_ = decoder_factory_();
+      ok = decode();
+    }
   }
   for (const auto& v : videos_) {
     if (!ok) break;
     if (v.stream == 0) continue;
-    ok = have_keyframe_ && DecodeRegion(v, frame_id, capture_time, changed);
+    ok = have_keyframe_ && DecodeRegion(v, frame_id, capture_time, changed, why);
   }
   if (ok && !ops_.tiles.empty()) {
     if (!have_keyframe_) {
@@ -332,18 +364,32 @@ void ViewerSession::Handle(proto::Message&& m) {
       ++stats_.decode_errors;
     }
   }
-  // Undecodable: ask for a refresh, but not for every frame still on the way.
-  if (!ok && transport_ && (last_request_us_ == 0 || t1 - last_request_us_ >= 250'000)) {
-    last_request_us_ = t1;
-    RequestKeyframe();
+  if (!ok) {
+    if (!broken_) log::Warn("a picture could not be decoded" + (why.empty() ? "" : " (" + why + ")") + ": asking for a refresh");
+    broken_ = true;
+    refresh_failed_ = refresh_failed_ || refresh;
+  } else if (full) {
+    if (broken_) log::Info("the picture is whole again");
+    broken_ = refresh_failed_ = false;
+    last_request_us_ = 0;
   }
+  if (!ok || refresh_failed_) AskForRefresh();
   begin_.reset();
   videos_.clear();
   lossless_.reset();
 }
 
-bool ViewerSession::DecodeRegion(const proto::VideoData& v, uint64_t frame_id,
-                                 uint64_t capture_time, std::vector<Rect>& changed) {
+// Asks for a full picture. Once is enough for everything that cannot be
+// decoded until it is here.
+void ViewerSession::AskForRefresh() {
+  const uint64_t now = capture::MonotonicMicros();
+  if (!transport_ || (last_request_us_ != 0 && now - last_request_us_ < kRefreshPauseUs)) return;
+  last_request_us_ = now;
+  RequestKeyframe();
+}
+
+bool ViewerSession::DecodeRegion(const proto::VideoData& v, uint64_t frame_id, uint64_t capture_time,
+                                 std::vector<Rect>& changed, std::string& why) {
   auto it = region_dec_.find(v.stream);
   if (v.keyframe) {
     // A keyframe starts the stream over: the area may have a new size.
@@ -364,8 +410,8 @@ bool ViewerSession::DecodeRegion(const proto::VideoData& v, uint64_t frame_id,
   if (it == region_dec_.end()) return false;  // joined the stream mid-way
   it->second.last_used = frame_id;
   const size_t stride = static_cast<size_t>(width_) * 4;
-  return it->second.dec->Decode(
-      v.parameter_sets, v.nal_data, capture_time, [&](const tile::ImageView& img, uint64_t) {
+  return DecodePicture(
+      *it->second.dec, v, capture_time, why, [&](const tile::ImageView& img, uint64_t) {
         Rect r{v.x, v.y, img.width, img.height};
         // Clip to the screen.
         const int32_t x0 = std::max(r.x, 0), y0 = std::max(r.y, 0);

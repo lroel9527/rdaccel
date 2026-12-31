@@ -146,6 +146,14 @@ CGEventRef CreateScrollGestureEvent(const InputEvent& ev) {
   return e;
 }
 
+CGEventRef CreateKeyEvent(const InputEvent& ev) {
+  const uint32_t vk = HidToMacKeyCode(ev.code);
+  if (vk == kNoKeyCode) return nullptr;
+  CGEventRef e = CGEventCreateKeyboardEvent(nullptr, static_cast<CGKeyCode>(vk), ev.kind == InputKind::kKeyDown);
+  if (e) CGEventSetFlags(e, Flags(ev.modifiers));
+  return e;
+}
+
 int64_t ClickCounter::Press(int button, CGPoint at, int32_t told, Clock::time_point now) {
   const bool again = button == button_ && now - when_ < std::chrono::milliseconds(500) &&
                      std::abs(at.x - where_.x) < 4 && std::abs(at.y - where_.y) < 4;
@@ -154,6 +162,42 @@ int64_t ClickCounter::Press(int button, CGPoint at, int32_t told, Clock::time_po
   when_ = now;
   where_ = at;
   return count_;
+}
+
+namespace {
+
+// The kMod* of a modifier key (left or right), 0 for any other.
+uint32_t ModifierOf(uint32_t hid) {
+  constexpr uint32_t kMods[] = {kModCtrl, kModShift, kModAlt, kModMeta};  // from 0xE0, then the right ones
+  return hid >= 0xE0 && hid <= 0xE7 ? kMods[hid & 3] : 0;
+}
+
+}  // namespace
+
+void HeldKeys::Note(const InputEvent& ev) {
+  caps_ = ev.modifiers & kModCaps;
+  std::erase(down_, ev.code);
+  if (ev.kind == InputKind::kKeyDown) down_.push_back(ev.code);
+}
+
+uint32_t HeldKeys::modifiers() const {
+  uint32_t mods = caps_;
+  for (uint32_t key : down_) mods |= ModifierOf(key);
+  return mods;
+}
+
+std::vector<InputEvent> HeldKeys::LetGo() {
+  std::stable_partition(down_.begin(), down_.end(), [](uint32_t key) { return ModifierOf(key) == 0; });
+  std::vector<InputEvent> ups;
+  while (!down_.empty()) {
+    InputEvent up;
+    up.kind = InputKind::kKeyUp;
+    up.code = down_.front();
+    down_.erase(down_.begin());
+    up.modifiers = modifiers();
+    ups.push_back(up);
+  }
+  return ups;
 }
 
 namespace {
@@ -315,9 +359,13 @@ class MacInjector final : public IInputInjector {
   MacInjector(CGDirectDisplayID id, int32_t src_w, int32_t src_h) : id_(id), src_w_(src_w), src_h_(src_h) {}
 
   ~MacInjector() override {
-    // Release what the viewer left pressed.
+    // Release what the viewer left pressed: the buttons first, with the
+    // modifiers still down (Option makes a drag a copy).
     for (int b = 0; b < 5; ++b) {
-      if (held_ & (1u << b)) Post(MouseEvent(false, b, last_));
+      if (!(held_ & (1u << b))) continue;
+      CGEventRef e = MouseEvent(false, b, last_);
+      if (e) CGEventSetFlags(e, Flags(keys_.modifiers()));
+      Post(e);
     }
     // And end the gesture it was in the middle of: the application under it
     // waits for that.
@@ -327,6 +375,7 @@ class MacInjector final : public IInputInjector {
       open_.delta_x = open_.delta_y = 0;
       PostGesture(open_);
     }
+    for (const InputEvent& up : keys_.LetGo()) Post(CreateKeyEvent(up));
     if (ime_->switched()) RunOnMain([ime = ime_] { ime->Restore(); }, kMainTimeoutMs);
   }
 
@@ -396,15 +445,12 @@ class MacInjector final : public IInputInjector {
             std::chrono::steady_clock::now() - last_text_ > kTextIdle) {
           RunOnMain([ime = ime_] { ime->Restore(); }, kMainTimeoutMs);
         }
-        const uint32_t vk = HidToMacKeyCode(ev.code);
-        if (vk == kNoKeyCode) {
+        if (HidToMacKeyCode(ev.code) == kNoKeyCode) {
           if (error) *error = "no macOS key for HID usage " + std::to_string(ev.code);
           return false;
         }
-        CGEventRef e = CGEventCreateKeyboardEvent(nullptr, static_cast<CGKeyCode>(vk),
-                                                  ev.kind == InputKind::kKeyDown);
-        if (e) CGEventSetFlags(e, Flags(ev.modifiers));
-        Post(e);
+        Post(CreateKeyEvent(ev));
+        keys_.Note(ev);
         return true;
       }
       case InputKind::kText: {
@@ -566,6 +612,7 @@ class MacInjector final : public IInputInjector {
   int32_t src_w_ = 1, src_h_ = 1;
   CGPoint last_ = CGPointZero;
   uint32_t held_ = 0;  // bit per CGMouseButton
+  HeldKeys keys_;
   InputEvent open_;        // the last event of a gesture still going on (kMouseMove: none is)
   ClickCounter clicks_;
 };

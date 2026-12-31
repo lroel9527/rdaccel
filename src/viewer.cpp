@@ -185,7 +185,7 @@ void Viewer::FeedRecording(std::span<const uint8_t> bytes) {
   impl_->session->FeedVideoBytes(bytes);
 }
 
-std::string Viewer::decoder_name() const { return impl_->session->decoder_name(); }  // follows a codec change
+std::string Viewer::decoder_name() const { return impl_->session->decoder_name(); }
 
 ViewerStats Viewer::stats() const {
   ViewerStats st = impl_->session->stats();

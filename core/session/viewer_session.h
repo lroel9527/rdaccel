@@ -60,15 +60,13 @@ class ViewerSession {
   void SetCursorHandler(CursorFn fn);
   // Creates decoders: for video region streams (see
   // proto::VideoData::stream), and for the main stream when its size
-  // changes. Without one, region pictures count as decode errors and the
-  // decoder given to the constructor is kept.
+  // changes or its decoder fails at a keyframe. Without one, region pictures
+  // count as decode errors and the decoder given to the constructor is kept.
   using DecoderFactory = std::function<std::unique_ptr<codec::IHevcDecoder>()>;
   void SetDecoderFactory(DecoderFactory fn) { decoder_factory_ = std::move(fn); }
-  // The decoder in use now. Any thread.
-  std::string decoder_name() const {
-    std::lock_guard<std::mutex> l(name_mu_);
-    return decoder_name_;
-  }
+  // The name of the decoder given to the constructor (the factory makes more
+  // of its kind). Any thread.
+  const std::string& decoder_name() const { return decoder_name_; }
   void SendInput(const proto::InputEvent& ev);
   // Sends a KeyframeRequest (no-op without a transport).
   void RequestKeyframe();
@@ -94,8 +92,7 @@ class ViewerSession {
 
   transport::ITransport* transport_ = nullptr;
   std::unique_ptr<codec::IHevcDecoder> decoder_;
-  mutable std::mutex name_mu_;
-  std::string decoder_name_;  // decoder_->name(), under name_mu_
+  const std::string decoder_name_;
   DecoderFactory decoder_factory_;
   struct RegionDecoder {
     std::unique_ptr<codec::IHevcDecoder> dec;
@@ -104,7 +101,7 @@ class ViewerSession {
   static constexpr size_t kMaxRegionDecoders = 4;
   std::unordered_map<uint8_t, RegionDecoder> region_dec_;
   bool DecodeRegion(const proto::VideoData& v, uint64_t frame_id, uint64_t capture_time,
-                    std::vector<Rect>& changed);
+                    std::vector<Rect>& changed, std::string& why);
   proto::StreamParser video_parser_;
   proto::StreamParser control_parser_;
   proto::StreamParser cursor_parser_;
@@ -131,7 +128,17 @@ class ViewerSession {
   std::vector<uint8_t> screen_;
   bool have_keyframe_ = false;  // screen_ holds a whole picture
   uint64_t last_shown_ = 0;        // frame id
-  uint64_t last_request_us_ = 0;   // automatic keyframe requests, rate limited
+  // Something could not be decoded: what is shown is not whole until the
+  // next full picture, which was asked for.
+  bool broken_ = false;
+  // ... and that could not be decoded either. It is asked for again after
+  // kRefreshPauseUs, also when nothing more comes from a still screen.
+  bool refresh_failed_ = false;
+  // Between two requests: a refresh takes a round trip at least, and each is
+  // a whole screen on a path that may be metered.
+  static constexpr uint64_t kRefreshPauseUs = 1'000'000;
+  uint64_t last_request_us_ = 0;  // when the last one was sent; 0 = none since a full picture
+  void AskForRefresh();
   codec::LosslessDecoder lossless_dec_;
 
   mutable std::mutex mu_;

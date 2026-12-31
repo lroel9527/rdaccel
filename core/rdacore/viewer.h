@@ -120,7 +120,7 @@ class Viewer {
   ConnectionState state() const;
 
   // Asks the host for a full refresh. The viewer does this by itself when
-  // it cannot decode what arrives (at most every 250 ms); applications only
+  // it cannot decode what arrives (at most once a second); applications only
   // need it if they lose pictures on their side. The refresh comes with the
   // host's next frame.
   void RequestKeyframe();

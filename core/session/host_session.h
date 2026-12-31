@@ -3,8 +3,8 @@
 // Host side of a connection: every captured frame goes through tile change
 // detection; frames with no changed tile are skipped entirely. Changed tiles
 // with few colours (text, UI) go to the lossless layer; the rest are encoded
-// as one video picture (HEVC, or H.264 where chosen) and sent with the list
-// of regions the viewer should take from it.
+// as one video picture (HEVC) and sent with the list of regions the viewer
+// should take from it.
 //
 // Before that, when many tiles change, they are checked for scrolling or
 // window moves (tile/motion.h); moved tiles become copy commands. Tiles whose
@@ -17,8 +17,8 @@
 // bits on text it would blur anyway.
 //
 // Areas that behave like video (tile/video_region.h) get their own video
-// stream (of the session's codec), cropped to the area, with its own bitrate
-// and quality floor. Their tiles skip the classification above entirely; the full-screen encoder
+// stream, cropped to the area, with its own bitrate and quality floor.
+// Their tiles skip the classification above entirely; the full-screen encoder
 // keeps seeing the area as it was when the area opened (so it spends nothing
 // there), and when the area goes quiet its tiles are sent once more through
 // the normal path, so a paused video ends up sharp.
@@ -304,6 +304,10 @@ class HostSession {
   // connected after the stream started.
   void SendHello();
   bool keyframe_pending() const { return force_keyframe_; }
+  // Pictures the full-screen encoder has failed to make since the last one it
+  // made (one it chose to drop is no failure). It is the owner's to replace:
+  // with a new session, as for another size. Not thread-safe against OnFrame.
+  int encoder_failures() const { return encoder_failures_; }
   // Something is still owed to the viewer that needs no new picture: a
   // keyframe, video tiles of a picture the encoder dropped, tiles waiting to
   // be sent losslessly or still refining, poor video to be taken again, a
@@ -460,11 +464,13 @@ class HostSession {
   uint8_t QualityUnder(const Rect& r) const;
   bool MovedInTainted(const Frame& f, const Rect& tile_rect, uint8_t stale = 0xff) const;
   // Encodes the video areas that need it into `out`; false = a region
-  // encoder failed (the areas are then dropped and a keyframe is scheduled).
+  // encoder failed (the areas are then given back to the normal path, see
+  // RestRegions).
   bool EncodeRegions(const capture::CapturedFrame& frame, const std::vector<bool>& dirty,
                      uint64_t frame_id, std::vector<uint8_t>& out, size_t& bytes, size_t& pictures,
                      uint64_t& us);
   void FinishRegions(const std::vector<uint8_t>& busy, const std::vector<uint8_t>& changed, uint64_t now_us);
+  void RestRegions(const std::string& why, uint64_t now_us);
   int64_t VideoBitrate() const;
   int64_t RegionBitrate(const Rect& r) const;
   void Send(transport::Channel ch, const proto::Message& m);
@@ -489,6 +495,7 @@ class HostSession {
   // (switching clip, 1 Mbps).
   static constexpr uint64_t kRetakeRestUs = 500'000;
   uint64_t last_picture_us_ = 0;  // capture time of the last full-screen picture
+  int encoder_failures_ = 0;      // see encoder_failures()
   // Poor video taken again in one frame, at most this many tiles of it
   // (spreads the cost out, as kMaxRefreshPerFrame does).
   static constexpr size_t kMaxRetakeTilesPerFrame = 24;
@@ -571,7 +578,12 @@ class HostSession {
     bool need_key = true;
   };
   std::unordered_map<uint8_t, RegionEncoder> region_enc_;
-  bool regions_disabled_ = false;      // a region encoder could not be created
+  // An area's encoder failed, or could not be made: no areas until this
+  // capture time, the full-screen encoder has all of the screen. Then a busy
+  // area opens again, with a new encoder.
+  static constexpr uint64_t kRegionsRestUs = 5'000'000;
+  uint64_t regions_rest_until_us_ = 0;
+  bool regions_failing_ = false;  // ... and none has made a picture since (logged once)
   std::vector<size_t> pending_sharpen_;  // tiles of closed areas, for the next frame
   double lossless_bytes_per_tile_ = 1500;  // running estimate, for the owed tiles' budget
   uint64_t progressive_last_us_ = 0;       // capture time of the last frame that sent owed tiles

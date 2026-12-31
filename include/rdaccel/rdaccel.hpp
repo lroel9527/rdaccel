@@ -789,7 +789,8 @@ class Host {
     state_->on_input = std::move(fn);
   }
   // Errors on a background thread (encoder, capture, cursor). Every one
-  // stops the host except RDA_ERR_UNSUPPORTED (no cursor channel); take the
+  // stops the host except RDA_ERR_UNSUPPORTED (no cursor channel) and
+  // RDA_ERR_CODEC (no encoder: it is tried again every second); take the
   // status with the second form to tell them apart.
   void SetErrorHandler(ErrorHandler fn) {
     std::lock_guard<std::mutex> lock(state_->mu);

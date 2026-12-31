@@ -137,7 +137,8 @@ int main(int argc, char** argv) {
   std::atomic<bool> failed{false};
   host.SetErrorHandler([&](rda_status s, const std::string& e) {
     std::fprintf(stderr, "host: %s\n", e.c_str());
-    // A missing cursor is not fatal; anything else stops the stream.
+    // A missing cursor is not fatal; anything else ends this program (the
+    // host itself would go on trying to make an encoder).
     if (s != RDA_ERR_UNSUPPORTED) failed = true;
   });
   std::atomic<bool> viewer_left{false};

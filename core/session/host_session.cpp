@@ -1,5 +1,6 @@
 #include "session/host_session.h"
 
+#include "log/log.h"
 #include "tile/text_cell.h"
 
 #include <algorithm>
@@ -68,7 +69,7 @@ HostSession::HostSession(transport::ITransport* transport,
   }
   if (options_.text_mode) SetBitrate(options_.bitrate_bps);  // the encoder's share
   if (options_.mirror_decoder_factory && options_.text_video_min_db > 0) {
-    if (auto decoder = options_.mirror_decoder_factory()) mirror_ = std::make_unique<PictureMirror>(std::move(decoder));
+    mirror_ = std::make_unique<PictureMirror>(options_.mirror_decoder_factory);
   }
   SendHello();
 }
@@ -285,7 +286,7 @@ void HostSession::BeginFrame(Frame& f) {
   f.text = options_.text_mode && options_.lossless;
   // (Video areas as without text mode: a film in its own cropped stream is
   // both smoother and cheaper than in full-screen pictures.)
-  f.use_regions = options_.region_encoder_factory && !regions_disabled_;
+  f.use_regions = options_.region_encoder_factory && f.in.capture_time_us >= regions_rest_until_us_;
   if (regions_.cols() != differ_.cols() || regions_.rows() != differ_.rows()) {
     regions_.Reset(width_, height_);
   }
@@ -1902,7 +1903,10 @@ bool HostSession::EncodePicture(Frame& f, std::string* error, bool* done) {
   // the next; without, there is no such picture, see SharpenAfterProgressive.)
   f.au = encoder_->Encode(picture_.view(), f.in.capture_time_us, f.key || (f.sharpen && !f.text));
   f.picture_coded = f.au.has_value();
-  if (f.au) last_picture_us_ = f.in.capture_time_us;
+  if (f.au) {
+    last_picture_us_ = f.in.capture_time_us;
+    encoder_failures_ = 0;
+  }
   if (f.au && f.text && mirror_) f.mirrored = f.au;
   if (f.au && f.text) {
     for (size_t idx = 0; idx < f.n_tiles; ++idx) ledger_[idx].stale &= static_cast<uint8_t>(~kStaleVideo);
@@ -1953,6 +1957,7 @@ bool HostSession::EncodePicture(Frame& f, std::string* error, bool* done) {
   // not a failure.
   const std::string& why = encoder_->last_error();
   if (why.empty()) return true;
+  ++encoder_failures_;
   if (error) *error = why;
   std::lock_guard<std::mutex> lock(mu_);
   ++stats_.encode_errors;
@@ -1974,7 +1979,6 @@ void HostSession::SendFrame(Frame& f) {
     }
     regions_.Clear();
     region_enc_.clear();
-    regions_disabled_ = true;
     region_bytes.clear();
     region_payload = region_pictures = 0;
   }
@@ -2104,6 +2108,7 @@ void HostSession::MeasureVideo(Frame& f) {
     }
   });
   if (!decoded) ledger_.GiveUpPoor();
+  if (mirror_->wants_keyframe()) force_keyframe_ = true;  // (nothing would be measured from here on)
 }
 
 // The pixels the viewer takes from this frame's picture, in taken_: all of
@@ -2279,7 +2284,10 @@ bool HostSession::EncodeRegions(const capture::CapturedFrame& frame, const std::
       cfg.bitrate_bps = RegionBitrate(reg.rect);
       std::string err;
       re.enc = options_.region_encoder_factory(cfg, &err);
-      if (!re.enc) return false;
+      if (!re.enc) {
+        RestRegions(err, frame.capture_time_us);
+        return false;
+      }
       re.need_key = true;
       std::lock_guard<std::mutex> lock(mu_);
       ++stats_.regions_opened;
@@ -2292,7 +2300,10 @@ bool HostSession::EncodeRegions(const capture::CapturedFrame& frame, const std::
     auto au = re.enc->Encode(crop, frame.capture_time_us, re.need_key);
     us += capture::MonotonicMicros() - t0;
     if (!au) {
-      if (!re.enc->last_error().empty()) return false;
+      if (!re.enc->last_error().empty()) {
+        RestRegions(re.enc->last_error(), frame.capture_time_us);
+        return false;
+      }
       // Dropped by the encoder (VideoToolbox does at low rates). Its
       // references are intact and every picture codes the whole area, so the
       // next one catches up; a dropped keyframe is asked for again. (Asking
@@ -2302,6 +2313,8 @@ bool HostSession::EncodeRegions(const capture::CapturedFrame& frame, const std::
       continue;
     }
     re.need_key = false;
+    if (regions_failing_) log::Info("video areas have streams of their own again");
+    regions_failing_ = false;
     proto::VideoData vd;
     vd.frame_id = frame_id;
     vd.keyframe = au->keyframe;
@@ -2315,6 +2328,14 @@ bool HostSession::EncodeRegions(const capture::CapturedFrame& frame, const std::
     proto::EncodeTo(vd, out);
   }
   return true;
+}
+
+// Areas are a saving, not needed for the picture: where an encoder of theirs
+// fails, the full-screen one does without them for a while.
+void HostSession::RestRegions(const std::string& why, uint64_t now_us) {
+  regions_rest_until_us_ = now_us + kRegionsRestUs;
+  if (!regions_failing_) log::Warn("a video area's encoder failed (" + why + "): its area goes with the whole screen for now");
+  regions_failing_ = true;
 }
 
 void HostSession::FinishRegions(const std::vector<uint8_t>& busy,

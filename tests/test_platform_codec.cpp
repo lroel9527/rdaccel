@@ -5,6 +5,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 #include <atomic>
 #include <chrono>
@@ -64,7 +65,7 @@ void RoundTrip(std::string& used) {
     ASSERT_TRUE(au) << "frame " << i << ": " << enc->last_error();
     if (i == 0) {
       EXPECT_TRUE(au->keyframe);
-      EXPECT_EQ(au->parameter_sets.size(), ps_count) << "expected (VPS,) SPS, PPS";
+      EXPECT_EQ(au->parameter_sets.size(), ps_count) << "expected VPS, SPS, PPS";
       EXPECT_EQ(codec::HevcNalTypeOf(au->parameter_sets[0]), codec::kNalVps);
     } else {
       EXPECT_FALSE(au->keyframe) << "unexpected keyframe at " << i;
@@ -92,6 +93,41 @@ void RoundTrip(std::string& used) {
 TEST(PlatformCodec, EncodeDecodeRoundTrip) {
   std::string used;
   RoundTrip(used);
+}
+
+// Trying an encoder out takes as long as a session and a picture, on the way
+// of the frame that opens a video area. Once the best kind is known to work in
+// this process it is taken without that.
+TEST(PlatformCodec, AnEncoderOfAKindThatWorkedIsNotTriedOutAgain) {
+  static std::atomic<int> tried;
+  log::SetSink([](void*, int, const char* m) { tried += std::strstr(m, "video encoder: trying") != nullptr; }, nullptr,
+               log::Level::kDebug);
+  std::string name;
+  auto open = [&](int32_t w, int32_t h, int32_t fps) {
+    tried = 0;
+    std::string err;
+    auto enc = platform::CreateVideoEncoder({w, h, fps, 1'000'000}, &err);
+    EXPECT_TRUE(enc) << err;
+    if (!enc) return -1;
+    name = enc->name();
+    // The first picture of the real stream comes out, whatever was tried.
+    std::vector<uint8_t> px;
+    capture::RenderSyntheticFrame(0, w, h, px);
+    EXPECT_TRUE(enc->Encode({px.data(), w, h, w * 4}, 0, true)) << w << "x" << h << ": " << enc->last_error();
+    return tried.load();
+  };
+  open(640, 360, 60);  // (perhaps the first here, perhaps not)
+  if (name.find("low-latency") != std::string::npos) {
+    EXPECT_EQ(open(576, 128, 60), 0);
+    EXPECT_EQ(open(1408, 880, 60), 0);
+    // Strips longer than 8:1 are always tried out: the low-latency encoder
+    // fails some of them, at the first picture. That goes for them alone.
+    EXPECT_GT(open(1408, 128, 30), 0);
+    EXPECT_GT(open(2112, 128, 60), 0);
+    EXPECT_EQ(open(640, 360, 60), 0);
+    EXPECT_NE(name.find("low-latency"), std::string::npos) << name;
+  }
+  log::SetSink(nullptr, nullptr, log::Level::kInfo);
 }
 
 TEST(PlatformCursor, ReadsTheSystemCursor) {

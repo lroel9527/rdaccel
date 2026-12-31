@@ -14,6 +14,7 @@
 #include <optional>
 #include <shared_mutex>
 #include <thread>
+#include <utility>
 
 #include "capture/capturer.h"
 #if RDACCEL_HAVE_AUDIO
@@ -187,9 +188,10 @@ struct Host::Impl {
   std::condition_variable idle_cv;
   bool idle_stop = false;
   std::atomic<uint64_t> last_frame_us{0};
-  // A copy of the newest frame skipped, for congestion or while the picture
-  // is paused (under submit_mu).
+  // A copy of the newest frame skipped: for congestion, while the picture is
+  // paused, or while there is no encoder (under submit_mu).
   std::vector<uint8_t> skipped_px;
+  int32_t skipped_w = 0, skipped_h = 0;
   // A frame was skipped since the last one that reached the session: its
   // changes are not in the next frame's dirty rects (those are relative to
   // the source's previous frame), so the next frame is compared in full.
@@ -201,30 +203,35 @@ struct Host::Impl {
     std::unique_lock<std::mutex> lock(idle_mu);
     while (!idle_cv.wait_for(lock, std::chrono::milliseconds(25), [&] { return idle_stop; })) {
       AudioPathTick(capture::MonotonicMicros());
-      if (failed || picture_paused) continue;
+      if (picture_paused) continue;
       const uint64_t now = capture::MonotonicMicros();
       if (now - last_frame_us.load() < kIdleResubmitUs) continue;
       // Under submit_mu throughout, so no newer frame (or new session) can
       // go in between.
       std::lock_guard<std::mutex> l(submit_mu);
+      if (CurrentLink()->disconnected()) continue;  // nobody to send to
+      if (EncoderBroken() && now < encoder_retry_us) continue;
       session::HostSession* s = session.get();
-      if (!s) continue;
       std::vector<uint8_t> px;
+      int32_t w = 0, h = 0;
       if (!skipped_px.empty()) {
         px = std::move(skipped_px);
         skipped_px.clear();
-      } else if (s->keyframe_pending() || (screen_capture && s->work_pending(now))) {
+        w = skipped_w;
+        h = skipped_h;
+      } else if (s && (s->keyframe_pending() || (screen_capture && s->work_pending(now)))) {
         // Screen capture (ScreenCaptureKit, PipeWire) delivers no frames
         // while nothing changes, so what the last change left owed would
         // wait for the next one. An application feeding frames itself
         // decides when to send them.
         px = s->last_frame();
+        w = s->width();
+        h = s->height();
       } else {
         continue;
       }
-      if (CurrentLink()->disconnected()) continue;  // nobody to send to
       capture::CapturedFrame f;
-      f.bgra = {px.data(), s->width(), s->height(), s->width() * 4};
+      f.bgra = {px.data(), w, h, w * 4};
       f.capture_time_us = now;
       {
         std::lock_guard<std::mutex> m(mu);
@@ -238,9 +245,26 @@ struct Host::Impl {
   std::atomic<bool> picture_paused{false};
 
   std::mutex submit_mu;  // serializes frames (screen capture vs SubmitFrame)
-  std::atomic<bool> failed{false};  // encoder creation failed; drop further frames
   uint64_t encode_errors_reported = 0;
   int32_t width = 0, height = 0;
+
+  // An encoder that stops working (all under submit_mu). macOS encodes in
+  // another process: when that dies, or the session goes bad, the picture
+  // stands still while everything else goes on, so nobody reconnects. After
+  // kEncoderFailures pictures in a row that failed, or when none could be
+  // made, it is replaced as for a frame of another size, with the session;
+  // at most every kEncoderRetryUs, for as long as it takes. What comes
+  // meanwhile is only kept.
+  static constexpr int kEncoderFailures = 2;
+  static constexpr uint64_t kEncoderRetryUs = 1'000'000;
+  bool no_encoder = false;        // the last one could not be made
+  uint64_t encoder_retry_us = 0;  // no other before this
+  std::string encoder_error;      // why the last one failed
+  // Logged, and told to the application, once until an encoder works again.
+  bool encoder_down = false, encoder_down_told = false;
+  bool EncoderBroken() const {
+    return no_encoder || (session && session->encoder_failures() >= kEncoderFailures);
+  }
 
   std::unique_ptr<session::RateController> rate;  // only touched under submit_mu
   // What the transport's datagrams (sound) take of the path, over about the
@@ -449,9 +473,14 @@ struct Host::Impl {
       std::lock_guard<std::mutex> s(session_mu);
       if (session) {
         carry_next = session->stats();
-        px = skipped_px.empty() ? session->last_frame() : std::move(skipped_px);
+        px = session->last_frame();
         w = session->width();
         h = session->height();
+      }
+      if (!skipped_px.empty()) {
+        px = std::move(skipped_px);
+        w = skipped_w;
+        h = skipped_h;
       }
       old_session = std::move(session);
     }
@@ -471,7 +500,7 @@ struct Host::Impl {
     auto [old_t, old_l] = Attach(std::move(next), /*announce=*/true);
     old_t.reset();
     old_l.reset();
-    if (!px.empty() && !failed) {
+    if (!px.empty()) {
       capture::CapturedFrame f;
       f.bgra = {px.data(), w, h, w * 4};
       f.capture_time_us = capture::MonotonicMicros();
@@ -650,22 +679,27 @@ struct Host::Impl {
 
   void KeepSkipped(const capture::CapturedFrame& f) {
     full_diff_next = true;
-    skipped_px.resize(static_cast<size_t>(width) * height * 4);
-    for (int32_t y = 0; y < height; ++y) {
-      std::memcpy(skipped_px.data() + static_cast<size_t>(y) * width * 4,
-                  f.bgra.data + static_cast<size_t>(y) * f.bgra.stride, static_cast<size_t>(width) * 4);
+    skipped_w = f.bgra.width;
+    skipped_h = f.bgra.height;
+    const size_t row = static_cast<size_t>(skipped_w) * 4;
+    skipped_px.resize(row * skipped_h);
+    for (int32_t y = 0; y < skipped_h; ++y) {
+      std::memcpy(skipped_px.data() + y * row, f.bgra.data + static_cast<size_t>(y) * f.bgra.stride, row);
     }
   }
 
   bool OnFrameLocked(const capture::CapturedFrame& f, std::string* error) {
-    last_frame_us = capture::MonotonicMicros();
-    if (failed) {
-      if (error) *error = "host stopped after an earlier encoder error";
+    const uint64_t came_us = capture::MonotonicMicros();
+    last_frame_us = came_us;
+    const bool broken = EncoderBroken();
+    if (broken && came_us < encoder_retry_us) {
+      KeepSkipped(f);
+      if (error) *error = encoder_error;
       return false;
     }
     const bool resized = session && (f.bgra.width != width || f.bgra.height != height);
     // A new session in place of the running one, for the same viewer.
-    const bool restart = resized;
+    const bool restart = session && (resized || broken);
     const bool want_text = text_mode;
     if (want_text != text_applied) {
       text_applied = want_text;
@@ -676,12 +710,20 @@ struct Host::Impl {
       codec::EncoderConfig cfg{f.bgra.width, f.bgra.height, config.fps, rate ? rate->encoder_bps() : StartBitrate(),
                                config.min_qp};
       std::string err;
-      auto enc = platform::CreateVideoEncoder(cfg, &err);
+      auto enc = config.encoder_factory(cfg, &err);
+      no_encoder = !enc;
+      if (broken || !enc) encoder_retry_us = capture::MonotonicMicros() + kEncoderRetryUs;
       if (!enc) {
-        failed = true;
+        encoder_error = err;
         if (error) *error = err;
-        ReportError(err);  // also reaches apps that only use screen capture
+        KeepSkipped(f);
+        encoder_down = true;
+        // (Also reaches apps that only use screen capture.)
+        if (!std::exchange(encoder_down_told, true)) ReportError(err + "; trying again every second");
         return false;
+      }
+      if (broken && !std::exchange(encoder_down, true)) {
+        log::Warn("the video encoder stopped working (" + encoder_error + "): a new one takes over");
       }
       {
         std::lock_guard<std::mutex> l(mu);
@@ -706,11 +748,7 @@ struct Host::Impl {
       opts.refresh = config.refresh;
       opts.progressive = config.progressive;
       opts.text_mode = text_applied;
-      if (config.video_regions) {
-        opts.region_encoder_factory = [](const codec::EncoderConfig& c, std::string* e) {
-          return platform::CreateVideoEncoder(c, e);
-        };
-      }
+      if (config.video_regions) opts.region_encoder_factory = config.encoder_factory;
       // Text mode measures the video it sends by decoding its own pictures
       // (HostOptions::text_video_min_db).
       opts.mirror_decoder_factory = [] { return platform::CreateVideoDecoder(nullptr); };
@@ -809,14 +847,20 @@ struct Host::Impl {
     }
     if (!session->OnFrame(*in, &err)) {
       if (error) *error = err;
+      encoder_error = err;
       // One picture lost, the next one is a keyframe: not something the
-      // error handler reports (it reports only what stops the host). Logged
-      // the first time and then once per second's worth of frames; counted
-      // in encode_errors.
-      if (encode_errors_reported++ % static_cast<uint64_t>(std::max(1, config.fps)) == 0) {
+      // error handler reports (it reports only what stops the picture).
+      // Logged the first time and then once per second's worth of frames;
+      // counted in encode_errors. (Not where encoders fail one after the
+      // other: that is one event, logged when the first was replaced.)
+      if (!encoder_down && encode_errors_reported++ % static_cast<uint64_t>(std::max(1, config.fps)) == 0) {
         log::Warn("encode failed: " + err);
       }
       return false;
+    }
+    if (encoder_down && session->encoder_failures() == 0) {
+      encoder_down = encoder_down_told = false;
+      log::Info("the video encoder works again");
     }
     return true;
   }
@@ -825,6 +869,7 @@ struct Host::Impl {
 Host::Host(std::unique_ptr<Transport> transport, HostConfig config)
     : impl_(std::make_unique<Impl>()) {
   impl_->config = std::move(config);
+  if (!impl_->config.encoder_factory) impl_->config.encoder_factory = platform::CreateVideoEncoder;
   impl_->text_mode = impl_->config.text_mode;
   impl_->on_state = std::move(impl_->config.on_state);
   impl_->on_message = std::move(impl_->config.on_message);

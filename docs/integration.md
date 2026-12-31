@@ -133,7 +133,7 @@ host.SetInputHandler([&](const rdaccel::InputEvent& ev) { injector->Inject(ev); 
 | `on_cursor` | 传输的接收线程 | 光标不等画面解码，所以可能和 `on_frame` 同时执行，两者共用的状态要加锁。`CursorState::image` 只在回调期间有效 |
 | `Host` 的 `SetInputHandler`、`SetMessageHandler`、认证钩子，`Viewer` 的 `on_message` | 传输的接收线程 | 同上 |
 | 连接状态回调（`SetStateHandler` / `on_state`） | 传输的接收线程，或库的心跳线程（超时） | 可能和画面回调同时执行。回调里可以调用 `SendMessage`，但不要析构 `Host` / `Viewer` |
-| `Host` 的 `SetErrorHandler` 回调（C：`on_error`） | 出错的那个后台线程（采集线程、光标线程） | 不要在回调里析构 `Host` 或调用 `StopScreenCapture` |
+| `Host` 的 `SetErrorHandler` 回调（C：`on_error`） | 出错的那个后台线程（采集线程、光标线程、静止时补发画面的线程） | 不要在回调里析构 `Host` 或调用 `StopScreenCapture` |
 | 日志回调（`rda_set_log` / `SetLogHandler`） | 任意库线程，可能并发 | 自己加锁；消息里没有画面、按键或消息内容 |
 | `Host::SubmitFrame` | 调用者的线程，同步编码 | 不能并发调用；返回时这一帧已经发给传输 |
 | `Host::SetCursor`、`SetCursorImage`、`RequestKeyframe`、`stats` | 任意线程 | 线程安全 |
@@ -227,11 +227,11 @@ rda_audio_player_destroy(player);                  /* 在 viewer 之前 */
 - 能失败的 C 函数都返回 `rda_status`：`RDA_OK` 是 0，错误是负数。常见的有 `RDA_ERR_INVALID_ARG`（参数或配置不对）、`RDA_ERR_UNSUPPORTED`（这台机器没有视频编解码器）、`RDA_ERR_PERMISSION`（macOS 没给屏幕录制权限）、`RDA_ERR_CODEC`、`RDA_ERR_TRANSPORT`、`RDA_ERR_CLOSED`、`RDA_ERR_IO`。`rda_status_str()` 给出名字，`rda_last_error()` 给出本线程上一次失败的详细原因。C++ 包装层把详细原因写进 `std::string* error`。
 - 库自己从不往终端打印。要看日志就用 `rda_set_log(fn, user, RDA_LOG_INFO)` 或 `rdaccel::SetLogHandler(...)` 装一个接收函数。
 - `Host::stats()` 和 `Viewer::stats()` 随时可以调用，返回的都是累计值，每秒取一次求差就是速率（`examples/serve.cpp` 就是这么做的）。
-- 错误回调（C：`on_error`）只报两类事：`RDA_ERR_UNSUPPORTED` 表示光标通道不可用，画面照常传；其他状态都表示 Host 已经停止、不会再出画面，应用应该销毁它（不在回调里）。
-  `RDA_ERR_CODEC` 是编码器创建失败；`RDA_ERR_PERMISSION` / `RDA_ERR_CLOSED` 是采集中途停止（macOS 收回屏幕录制权限、显示器拔掉）。
-- 编码器创建失败：`SubmitFrame` 返回 false，错误处理回调收到原因，之后的帧都会被拒绝。
-- 编码偶尔失败：返回 false，下一帧自动变成全屏刷新。这不进错误回调，只写日志并计入 `encode_errors`。
-- 接收端解码失败（或者从中途接入）：Viewer 自动向 Host 请求关键帧（最多每 250 ms 一次），Host 在下一帧发全屏刷新。`ViewerStats::keyframe_requests` 和 `HostStats::keyframe_requests` 记录次数。屏幕完全静止、没有新帧进来时（macOS 的 ScreenCaptureKit 只在画面变化时出帧，自己喂帧的程序也可能停喂），Host 在 100 ms 后用记住的最后一帧补发；因为拥塞跳过的那一帧也是这样补上，`HostStats::frames_resubmitted` 记录次数。
+- 错误回调（C：`on_error`）只报三类事：`RDA_ERR_UNSUPPORTED` 表示光标通道不可用，画面照常传；`RDA_ERR_CODEC` 表示现在建不出编码器，画面停着，Host 自己接着试；其他状态都表示 Host 已经停止、不会再出画面，应用应该销毁它（不在回调里）：
+  `RDA_ERR_PERMISSION` / `RDA_ERR_CLOSED` 是采集中途停止（macOS 收回屏幕录制权限、显示器拔掉）。
+- 编码器创建失败：错误处理回调收到一次原因，Host 每秒再试一次，直到建出来（3.9 及以前到这里就停了，之后的帧都被拒绝）。这期间来的帧只留最新一张，`SubmitFrame` 返回 false；建出来以后就从留着的这张接着发，不用再送一帧。
+- 编码失败：返回 false，下一帧自动变成全屏刷新。连续两张失败就换一个新的编码器，最多每秒一次。这不进错误回调，只写日志并计入 `encode_errors`。编码器选择丢掉的画面（低码率时会）不算失败，计入 `encoder_drops`。
+- 接收端解码失败（或者从中途接入）：Viewer 自动向 Host 请求关键帧（最多每秒一次），Host 在下一帧发全屏刷新；连关键帧也解不出来就换一个新的解码器再解。`ViewerStats::keyframe_requests` 和 `HostStats::keyframe_requests` 记录次数。屏幕完全静止、没有新帧进来时（macOS 的 ScreenCaptureKit 只在画面变化时出帧，自己喂帧的程序也可能停喂），Host 在 100 ms 后用记住的最后一帧补发；因为拥塞跳过的那一帧也是这样补上，`HostStats::frames_resubmitted` 记录次数。
 - 光标读不到：错误回调收到 `RDA_ERR_UNSUPPORTED`，画面照常传输。
 
 ## 7. 平台要求

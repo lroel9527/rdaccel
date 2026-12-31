@@ -19,6 +19,11 @@
 
 namespace rdacore {
 
+namespace codec {
+struct EncoderConfig;
+class IHevcEncoder;
+}  // namespace codec
+
 struct HostConfig {
   int32_t fps = 60;
   int64_t bitrate_bps = 8'000'000;
@@ -125,6 +130,9 @@ struct HostConfig {
   // before the connection can change.
   std::function<void(ConnectionState, ConnectionError)> on_state;
   std::function<void(uint32_t type, std::span<const uint8_t> payload)> on_message;
+  // Makes the video encoders, the areas' too. Empty = the platform's; tests
+  // give one whose encoders break.
+  std::function<std::unique_ptr<codec::IHevcEncoder>(const codec::EncoderConfig&, std::string* error)> encoder_factory;
 };
 
 struct HostStats {

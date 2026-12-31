@@ -149,14 +149,13 @@ struct FrameBegin {
 struct VideoData {
   uint64_t frame_id = 0;
   bool keyframe = false;
-  // Parameter sets (HEVC: VPS, SPS, PPS; H.264: SPS, PPS), raw NAL units
-  // without start codes. Sent with every keyframe.
+  // Parameter sets (VPS, SPS, PPS), raw NAL units without start codes. Sent
+  // with every keyframe.
   std::vector<std::vector<uint8_t>> parameter_sets;
   // Tiles of the screen this frame is allowed to update. Empty = whole screen.
   std::vector<Rect> regions;
   // Encoded picture as 4-byte big-endian length-prefixed NAL units, exactly
-  // as VideoToolbox emits them (HVCC layout). The Linux encoder converts its
-  // Annex B output to this layout so both ends see the same format.
+  // as VideoToolbox emits them (HVCC layout).
   std::vector<uint8_t> nal_data;
   // 0 = the full-screen stream. Other values are video region streams: a
   // separate stream of the Hello's codec (own decoder, own keyframes) whose pictures cover

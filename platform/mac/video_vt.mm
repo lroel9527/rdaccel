@@ -5,11 +5,16 @@
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <string>
 #include <vector>
 #include <mutex>
 #include <optional>
+#include <utility>
+
+#include "log/log.h"
 
 namespace rdacore::platform {
 namespace {
@@ -39,12 +44,18 @@ void SetRate(VTSessionRef s, int64_t bps) { SetIntProp(s, kVTCompressionProperty
 // Encoder
 // ---------------------------------------------------------------------------
 
-// The parameter set at `index` of an encoder's format description, or the
-// count (and NAL length size) with a null `ps`.
-OSStatus GetParameterSet(CMFormatDescriptionRef fmt, size_t index, const uint8_t** ps, size_t* size, size_t* count,
-                         int* nal_len_size) {
-  return CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, index, ps, size, count, nal_len_size);
-}
+// No periodic keyframes: the host asks for one when it needs it.
+constexpr int64_t kKeyFrameInterval = 1 << 30;
+
+// A low-latency encoder has worked in this process, and none has failed
+// since: the next one is taken without a probe (see CreateVtEncoder).
+std::atomic<bool> low_latency_works{false};
+
+// ... which says nothing about pictures longer than 8:1. HEVC's levels bound
+// a picture's sides by the square root of 8 times its area; the low-latency
+// encoder chooses the level by the area alone, and then fails some of them
+// (1408 x 128 at 30 fps, 2112 x 128 at 60).
+bool IsStrip(const codec::EncoderConfig& c) { return std::max(c.width, c.height) > 8 * std::min(c.width, c.height); }
 
 class VtHevcEncoder final : public codec::IHevcEncoder {
  public:
@@ -98,8 +109,7 @@ class VtHevcEncoder final : public codec::IHevcEncoder {
     SetProp(session_, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
     SetProp(session_, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
     SetProp(session_, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel);
-    // No periodic keyframes: the host asks for one when it needs it.
-    SetIntProp(session_, kVTCompressionPropertyKey_MaxKeyFrameInterval, 1 << 30);
+    SetIntProp(session_, kVTCompressionPropertyKey_MaxKeyFrameInterval, kKeyFrameInterval);
     SetIntProp(session_, kVTCompressionPropertyKey_ExpectedFrameRate, cfg.fps);
     SetRate(session_, cfg.bitrate_bps);
     SetProp(session_, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2);
@@ -117,11 +127,10 @@ class VtHevcEncoder final : public codec::IHevcEncoder {
     if (!hardware_) return base + " (software)";
     return low_latency_ ? base + " (low-latency)" : base;
   }
-  bool hardware() const { return hardware_; }
 
   // Encodes one gray keyframe. Some machines (e.g. virtual Macs) create a
   // session but then fail every frame with kVTVideoEncoderNotAvailableNowErr,
-  // so a session is only trusted after this succeeds.
+  // so a flavour is only trusted after this succeeds.
   bool Probe(std::string* error) {
     std::vector<uint8_t> gray(static_cast<size_t>(cfg_.width) * cfg_.height * 4, 0x80);
     if (Encode({gray.data(), cfg_.width, cfg_.height, cfg_.width * 4}, 0, true)) return true;
@@ -151,10 +160,8 @@ class VtHevcEncoder final : public codec::IHevcEncoder {
     CVPixelBufferRef pb = nullptr;
     CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(session_);
     if (!pool || CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb) != kCVReturnSuccess) {
-      error_ = "could not get a pixel buffer from the encoder pool";
-      return std::nullopt;
+      return Fail("could not get a pixel buffer from the encoder pool");
     }
-    // M0 copies the frame; M1 will pass the captured IOSurface straight in.
     CVPixelBufferLockBaseAddress(pb, 0);
     auto* dst = static_cast<uint8_t*>(CVPixelBufferGetBaseAddress(pb));
     const size_t dst_stride = CVPixelBufferGetBytesPerRow(pb);
@@ -174,25 +181,47 @@ class VtHevcEncoder final : public codec::IHevcEncoder {
     OSStatus st = VTCompressionSessionEncodeFrame(session_, pb, pts, kCMTimeInvalid,
                                                   (__bridge CFDictionaryRef)props, nullptr, nullptr);
     CVPixelBufferRelease(pb);
-    if (st != noErr) {
-      error_ = OsStatusText("VTCompressionSessionEncodeFrame", st);
-      return std::nullopt;
-    }
-    // Wait for this frame's output so Encode() is synchronous, which keeps
-    // M0 simple. With low-latency mode this costs nothing extra.
+    if (st != noErr) return Fail(OsStatusText("VTCompressionSessionEncodeFrame", st));
+    // Wait for this frame's output: Encode() is synchronous. With
+    // low-latency mode this costs nothing extra.
     st = VTCompressionSessionCompleteFrames(session_, kCMTimeInvalid);
-    if (st != noErr) {
-      error_ = OsStatusText("VTCompressionSessionCompleteFrames", st);
-      return std::nullopt;
+    if (st != noErr) return Fail(OsStatusText("VTCompressionSessionCompleteFrames", st));
+    std::optional<codec::HevcAccessUnit> out;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (!callback_error_.empty()) return Fail(callback_error_);
+      out = std::exchange(pending_, std::nullopt);
     }
-    std::lock_guard<std::mutex> lock(mu_);
-    if (!callback_error_.empty()) error_ = callback_error_;
-    auto out = std::move(pending_);
-    pending_.reset();
+    if (out && out->keyframe && !SettingsKept()) return Fail("the process that encodes was replaced, the settings are lost");
     return out;
   }
 
  private:
+  std::nullopt_t Fail(const std::string& why) {
+    error_ = why;
+    if (low_latency_ && !IsStrip(cfg_)) low_latency_works = false;
+    return std::nullopt;
+  }
+
+  // When the process that encodes dies, VideoToolbox starts another and goes
+  // on with a keyframe, without an error, but also without what Init set: no
+  // QP floor, periodic keyframes, and 1.4 Mbps where 500 kbps were asked for
+  // (macOS 27.3). Such a session is of no use, and nothing tells of it, so
+  // one of the settings is read back with every keyframe (0.1 to 0.6 ms).
+  // Only where it did read back as set before.
+  bool SettingsKept() {
+    CFNumberRef n = nullptr;
+    if (VTSessionCopyProperty(session_, kVTCompressionPropertyKey_MaxKeyFrameInterval, kCFAllocatorDefault, &n) != noErr || !n) {
+      return true;
+    }
+    int64_t interval = 0;
+    CFNumberGetValue(n, kCFNumberSInt64Type, &interval);
+    CFRelease(n);
+    const bool kept = interval == kKeyFrameInterval;
+    settings_seen_ = settings_seen_ || kept;
+    return kept || !settings_seen_;
+  }
+
   static void OnOutput(void* refcon, void*, OSStatus status, VTEncodeInfoFlags flags,
                        CMSampleBufferRef sample) {
     static_cast<VtHevcEncoder*>(refcon)->HandleOutput(status, flags, sample);
@@ -210,7 +239,7 @@ class VtHevcEncoder final : public codec::IHevcEncoder {
     CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sample);
     int nal_len_size = 4;
     size_t ps_count = 0;
-    if (GetParameterSet(fmt, 0, nullptr, nullptr, &ps_count, &nal_len_size) != noErr) {
+    if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, 0, nullptr, nullptr, &ps_count, &nal_len_size) != noErr) {
       callback_error_ = "could not read the encoder's format description";
       return;
     }
@@ -226,7 +255,7 @@ class VtHevcEncoder final : public codec::IHevcEncoder {
     // Re-frame with 4-byte lengths (the wire format) and look at the NAL
     // types directly. The NotSync attachment is not reliable across encoders
     // (the software HEVC encoder does not mark its first frame), but an IRAP
-    // (H.264: IDR) NAL unit always means a keyframe. Parameter sets that an encoder puts
+    // NAL unit always means a keyframe. Parameter sets that an encoder puts
     // in-band are moved out, as the wire format carries them separately.
     size_t i = 0;
     while (i + static_cast<size_t>(nal_len_size) <= raw.size()) {
@@ -255,7 +284,7 @@ class VtHevcEncoder final : public codec::IHevcEncoder {
       for (size_t k = 0; k < ps_count; ++k) {
         const uint8_t* ps = nullptr;
         size_t ps_size = 0;
-        if (GetParameterSet(fmt, k, &ps, &ps_size, nullptr, nullptr) == noErr) {
+        if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, k, &ps, &ps_size, nullptr, nullptr) == noErr) {
           au.parameter_sets.emplace_back(ps, ps + ps_size);
         }
       }
@@ -268,6 +297,7 @@ class VtHevcEncoder final : public codec::IHevcEncoder {
   bool hardware_ = true;
   bool low_latency_ = false;
   int min_qp_now_ = 0;  // the floor in effect (SetMinQp); cfg_.min_qp at first
+  bool settings_seen_ = false;  // see SettingsKept()
   std::mutex mu_;
   std::optional<codec::HevcAccessUnit> pending_;
   std::string callback_error_;
@@ -411,17 +441,30 @@ class VtHevcDecoder final : public codec::IHevcDecoder {
 
 std::unique_ptr<codec::IHevcEncoder> CreateVtEncoder(const codec::EncoderConfig& cfg, std::string* error) {
   using Mode = VtHevcEncoder::Mode;
+  // A probe takes a session and a picture, on the way of the frame that opens
+  // a video area: the best flavour, once known to work, is taken without one.
+  // (A lesser one that a probe settled for is not remembered: every encoder
+  // after it would get that one too.)
+  if (low_latency_works && !IsStrip(cfg)) {
+    auto enc = std::make_unique<VtHevcEncoder>();
+    if (enc->Init(cfg, Mode::kLowLatencyHardware, nullptr)) return enc;
+  }
+  static const char* kNames[] = {"low-latency hardware", "hardware", "any"};
   std::string errors;
   for (Mode mode : {Mode::kLowLatencyHardware, Mode::kHardware, Mode::kAny}) {
     std::string err;
+    log::Debug("video encoder: trying " + std::string(kNames[static_cast<int>(mode)]) + " at " + std::to_string(cfg.width) +
+               "x" + std::to_string(cfg.height));
     auto probe = std::make_unique<VtHevcEncoder>();
     if (probe->Init(cfg, mode, &err) && probe->Probe(&err)) {
       // Fresh session for the real stream, so it starts at frame 0.
       probe.reset();
       auto enc = std::make_unique<VtHevcEncoder>();
-      if (enc->Init(cfg, mode, &err)) return enc;
+      if (enc->Init(cfg, mode, &err)) {
+        if (mode == Mode::kLowLatencyHardware) low_latency_works = true;
+        return enc;
+      }
     }
-    static const char* kNames[] = {"low-latency hardware", "hardware", "any"};
     if (!errors.empty()) errors += "; ";
     errors += std::string(kNames[static_cast<int>(mode)]) + ": " + err;
   }

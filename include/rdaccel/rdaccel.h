@@ -477,14 +477,18 @@ typedef struct rda_host_config {
   /* Something on a background thread failed. `status` says what it means:
    *   RDA_ERR_UNSUPPORTED  no cursor channel (cursor source unavailable);
    *                        the picture keeps streaming
+   *   RDA_ERR_CODEC        no encoder could be created. The picture stands
+   *                        still; the host tries again every second and goes
+   *                        on once one can be (up to 3.9 it had stopped, as
+   *                        below). Reported once until then
    *   anything else        the host has stopped and will send no more
    *                        pictures; destroy it (not from this callback):
-   *     RDA_ERR_CODEC       the encoder could not be created
    *     RDA_ERR_PERMISSION  capture stopped: permission taken away (macOS)
    *     RDA_ERR_CLOSED      capture stopped: display gone, sharing ended
-   * A single picture that fails to encode is not reported here (it is
-   * logged and counted in rda_host_stats.encode_errors; the next one is a
-   * keyframe). Capture or cursor thread. */
+   * A picture that fails to encode is not reported here (it is logged and
+   * counted in rda_host_stats.encode_errors; the next one is a keyframe),
+   * nor is an encoder that stops working and is replaced. Capture or cursor
+   * thread, or the one that sends a still screen again. */
   void (*on_error)(void* user, rda_status status, const char* message);
 
   /* Connection. */

@@ -94,7 +94,8 @@ static void on_error(void* user, rda_status status, const char* message) {
   host_app* app = (host_app*)user;
   fprintf(stderr, "host error %s: %s\n", rda_status_str(status), message);
   /* RDA_ERR_UNSUPPORTED: no cursor channel, the picture keeps streaming.
-   * Anything else: the host has stopped (encoder, capture). */
+   * RDA_ERR_CODEC: no encoder; the host would go on trying, this program
+   * gives up. Anything else: the capture has stopped. */
   if (status != RDA_ERR_UNSUPPORTED) events_set_fatal(&app->events);
 }
 

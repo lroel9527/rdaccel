@@ -140,39 +140,4 @@ uint64_t MonotonicMicros() {
       duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
-bool SyntheticCapturer::Start(const CaptureConfig& cfg, FrameFn on_frame) {
-  if (running_.exchange(true)) {
-    error_ = "already running";
-    return false;
-  }
-  const int32_t w = cfg.width > 0 ? cfg.width : 1920;
-  const int32_t h = cfg.height > 0 ? cfg.height : 1080;
-  const int32_t fps = std::max(1, cfg.fps);
-  thread_ = std::thread([this, w, h, fps, on_frame = std::move(on_frame)] {
-    std::vector<uint8_t> px;
-    const auto period = std::chrono::microseconds(1'000'000 / fps);
-    auto next = std::chrono::steady_clock::now();
-    for (uint64_t i = 0; running_ && (max_frames_ == 0 || i < max_frames_); ++i) {
-      CapturedFrame f;
-      f.dirty = RenderSyntheticFrame(i, w, h, px);
-      f.bgra = {px.data(), w, h, w * 4};
-      f.capture_time_us = MonotonicMicros();
-      on_frame(f);
-      next += period;
-      std::this_thread::sleep_until(next);
-    }
-    running_ = false;
-  });
-  return true;
-}
-
-void SyntheticCapturer::Join() {
-  if (thread_.joinable()) thread_.join();
-}
-
-void SyntheticCapturer::Stop() {
-  running_ = false;
-  Join();
-}
-
 }  // namespace rdacore::capture

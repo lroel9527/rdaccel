@@ -356,7 +356,6 @@ if(RDACCEL_BUILD_TESTS)
     tests/test_motion.cpp
     tests/test_tile_cache.cpp
     tests/test_video_region.cpp
-    tests/test_hevc_bitstream.cpp
     tests/test_lossless.cpp
     tests/test_local_pipe.cpp
     tests/test_reliable_transport.cpp
@@ -368,6 +367,7 @@ if(RDACCEL_BUILD_TESTS)
     tests/test_secure_transport.cpp
     tests/test_text_cells.cpp
     tests/test_steady_hold.cpp tests/test_text_cell.cpp
+    tests/test_recovery.cpp
   )
   # text_cells.h is a header of the clip tool (tools/clip), not of the library.
   set_source_files_properties(tests/test_text_cells.cpp PROPERTIES
@@ -426,7 +426,7 @@ if(RDACCEL_BUILD_TOOLS)
 endif()
 
 if(RDACCEL_BUILD_FUZZERS)
-  set(RDA_FUZZERS messages lossless viewer link secure reliable hevc recording)
+  set(RDA_FUZZERS messages lossless viewer link secure reliable recording)
   if(RDACCEL_AUDIO)
     list(APPEND RDA_FUZZERS audio)
   endif()

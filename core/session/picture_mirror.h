@@ -22,7 +22,8 @@ namespace rdacore::session {
 
 class PictureMirror {
  public:
-  explicit PictureMirror(std::unique_ptr<codec::IHevcDecoder> decoder) : decoder_(std::move(decoder)) {}
+  using DecoderFactory = std::function<std::unique_ptr<codec::IHevcDecoder>()>;
+  explicit PictureMirror(DecoderFactory factory) : factory_(std::move(factory)) {}
 
   // Whether it has decoded every picture since a keyframe, so that what it
   // decodes next is what the viewer shows.
@@ -33,12 +34,22 @@ class PictureMirror {
 
   // Decodes the next picture of the stream and calls `on_picture` with it
   // (BGRA, valid during the call). False if it is out of step or the decoder
-  // failed (then it stays out of step until a keyframe).
+  // failed (then it stays out of step until a keyframe, where a new decoder
+  // takes over from one that has stopped working).
   bool Decode(const codec::HevcAccessUnit& au, uint64_t pts_us, const std::function<void(const ImageView&)>& on_picture);
+  // The decoder failed in the middle of the stream, and only a keyframe
+  // brings the mirror back. (Not when it failed at one: asking for the next
+  // would go on for as long as decoders fail.)
+  bool wants_keyframe() const { return wants_keyframe_; }
 
  private:
-  std::unique_ptr<codec::IHevcDecoder> decoder_;
+  bool DecodeOnce(const codec::HevcAccessUnit& au, uint64_t pts_us, const std::function<void(const ImageView&)>& on_picture);
+
+  DecoderFactory factory_;
+  std::unique_ptr<codec::IHevcDecoder> decoder_;  // from the first keyframe on
   bool in_step_ = false;
+  bool wants_keyframe_ = false;
+  bool told_ = false;  // logged that it lost step
 };
 
 }  // namespace rdacore::session

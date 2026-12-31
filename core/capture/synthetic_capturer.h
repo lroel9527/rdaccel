@@ -7,8 +7,6 @@
 // grow by one character per frame (typing), and a small animated rectangle
 // that changes every frame (a video playing in a window).
 
-#include <atomic>
-#include <thread>
 #include <vector>
 
 #include "capture/capturer.h"
@@ -23,25 +21,5 @@ std::vector<Rect> RenderSyntheticFrame(uint64_t index, int32_t w, int32_t h,
 // (otherwise `bgra` must hold frame index - 1).
 std::vector<Rect> RenderSyntheticFrame(uint64_t index, int32_t w, int32_t h, uint8_t* bgra,
                                        bool full);
-
-class SyntheticCapturer final : public ICapturer {
- public:
-  // `max_frames` = 0 runs until Stop().
-  explicit SyntheticCapturer(uint64_t max_frames = 0) : max_frames_(max_frames) {}
-  ~SyntheticCapturer() override { Stop(); }
-
-  bool Start(const CaptureConfig& cfg, FrameFn on_frame) override;
-  void Stop() override;
-  const std::string& last_error() const override { return error_; }
-
-  // Blocks until the capturer has delivered max_frames (only if non-zero).
-  void Join();
-
- private:
-  uint64_t max_frames_;
-  std::atomic<bool> running_{false};
-  std::thread thread_;
-  std::string error_;
-};
 
 }  // namespace rdacore::capture

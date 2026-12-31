@@ -847,8 +847,9 @@ rda_status rda_host_create(rda_transport* transport, const rda_host_config* conf
     rdacore::log::Error(msg);
     if (raw->config.on_error) {
       // The contract (rdaccel.h, on_error): RDA_ERR_UNSUPPORTED only for the
-      // cursor, which is not fatal; anything else means the host stopped.
-      rda_status s = RDA_ERR_CODEC;  // the encoder could not be created
+      // cursor and RDA_ERR_CODEC for want of an encoder, which are not final;
+      // anything else means the host stopped.
+      rda_status s = RDA_ERR_CODEC;
       if (msg.rfind("cursor", 0) == 0) {
         s = RDA_ERR_UNSUPPORTED;
       } else if (msg.rfind("capture stopped", 0) == 0) {

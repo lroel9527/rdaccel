@@ -94,9 +94,8 @@ class FakeDecoder final : public codec::IHevcDecoder {
     }
     if (!ps.empty()) have_ps_ = true;
     if (!have_ps_) return false;  // like a real decoder: no picture before a keyframe
-    std::vector<std::span<const uint8_t>> nals;
-    if (!codec::SplitLengthPrefixed(nal_data, nals) || nals.empty()) return false;
-    const int w = nals[0][2], h = nals[0][3];
+    if (nal_data.size() < 8) return false;
+    const int w = nal_data[6], h = nal_data[7];  // (after the NAL's length and its header)
     px_.assign(static_cast<size_t>(w) * h * 4, 0);
     on_frame({px_.data(), w, h, w * 4}, pts);
     return true;
