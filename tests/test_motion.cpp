@@ -1,8 +1,12 @@
+#include <algorithm>
 #include <cstring>
+#include <random>
+#include <tuple>
 
 #include <gtest/gtest.h>
 
 #include "tile/motion.h"
+#include "tile/run_search.h"
 
 using namespace rdacore;
 
@@ -166,4 +170,71 @@ TEST(Motion, AnUnchangedTileJoinsTheMoveOnlyWhereItsSourceMayBeCopied) {
   EXPECT_FALSE(covers_blank(moves));
   ASSERT_EQ(asked.size(), 1u);
   EXPECT_EQ(asked[0], (Rect{128, 135, 64, 64}));
+}
+
+namespace {
+
+// Pictures the search leaps through differently: noise, text on plain paper,
+// a table whose cells repeat, stripes of two colours, and a plain one.
+std::vector<uint8_t> Content(int kind, int w, int h, std::mt19937& rng) {
+  std::vector<uint8_t> px(static_cast<size_t>(w) * h * 4, 250);
+  auto dot = [&](int x, int y, uint32_t c) { std::memcpy(&px[(static_cast<size_t>(y) * w + x) * 4], &c, 4); };
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      if (kind == 0) dot(x, y, rng());
+      if (kind == 1 && y % 16 < 10 && (x / 9 + y / 16) % 5 != 0) dot(x, y, 0xff000000u + (rng() % 3) * 0x303030u);
+      if (kind == 2) dot(x, y, (x % 40 == 0 || y % 20 == 0) ? 0xff808080u : (x * 7 + (y % 20) * 3) % 11 < 3 ? 0xff202020u : 0xfff8f8f8u);
+      if (kind == 3) dot(x, y, (x / (1 + y % 7)) % 2 ? 0xff0000ffu : 0xffffffffu);
+    }
+  }
+  return px;
+}
+
+using Place = std::tuple<uint32_t, int32_t, int32_t>;
+
+// Every place, one after the other.
+std::vector<Place> Everywhere(const ImageView& img, const std::vector<const uint8_t*>& runs, size_t limit) {
+  std::vector<Place> out;
+  for (uint32_t i = 0; i < runs.size(); ++i) {
+    std::vector<Place> of;
+    for (int32_t y = 0; y < img.height; ++y) {
+      for (int32_t x = 0; x + tile::kRunLength <= img.width; ++x) {
+        const uint8_t* p = img.data + static_cast<size_t>(y) * img.stride + static_cast<size_t>(x) * 4;
+        bool same = true;
+        for (int k = 0; k < tile::kRunLength && same; ++k) same = std::memcmp(p + k * 4, runs[i] + k * 4, 3) == 0;
+        if (same) of.emplace_back(i, x, y);
+      }
+    }
+    if (of.size() <= limit) out.insert(out.end(), of.begin(), of.end());
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+}  // namespace
+
+TEST(Motion, TheSearchFindsEveryPlaceARunCanBeAt) {
+  // The search looks at a small part of the picture only. What it finds is
+  // what looking everywhere finds, whatever the picture is like, at its edges
+  // and at any width, with runs that are there many times and others not.
+  std::mt19937 rng(7);
+  for (int round = 0; round < 60; ++round) {
+    const int w = 64 + static_cast<int>(rng() % 200), h = 20 + static_cast<int>(rng() % 60);
+    SCOPED_TRACE(testing::Message() << "picture " << round % 5 << ", " << w << " x " << h);
+    const auto px = Content(round % 5, w, h, rng), other = Content((round / 5) % 4, w, h, rng);
+    const ImageView img{px.data(), w, h, w * 4}, from{other.data(), w, h, w * 4};
+    std::vector<const uint8_t*> runs;
+    for (int k = 0; k < 24; ++k) {
+      const ImageView& of = k % 4 == 3 ? from : img;
+      const Rect tile{static_cast<int32_t>(rng() % (w - 63)), static_cast<int32_t>(rng() % (h - 4)), 64, 4};
+      if (const int32_t y = tile::MostDetailedRow(of, tile); y >= 0) {
+        runs.push_back(of.data + (static_cast<size_t>(y) * w + tile.x) * 4);
+      }
+    }
+    const size_t limit = 1 + rng() % 20;
+    std::vector<Place> found;
+    for (const auto& p : tile::FindRuns(img, runs, limit)) found.emplace_back(p.run, p.x, p.y);
+    std::sort(found.begin(), found.end());
+    EXPECT_EQ(found, Everywhere(img, runs, limit));
+  }
 }

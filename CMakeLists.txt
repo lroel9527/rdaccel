@@ -95,6 +95,7 @@ set(RDACCEL_SOURCES
   core/proto/messages.cpp
   core/tile/tile_diff.cpp
   core/tile/motion.cpp
+  core/tile/run_search.cpp
   core/tile/tile_cache.cpp
   core/tile/video_region.cpp
   core/codec/hevc_bitstream.cpp

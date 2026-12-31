@@ -1,37 +1,24 @@
 #include "tile/motion.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
-#include <map>
+
+#include "tile/run_search.h"
 
 namespace rdacore::tile {
 namespace {
 
-constexpr uint64_t kBase = 0x100000001b3ull;  // any odd multiplier works
-constexpr int kMinTransitions = 6;             // a probe row must have some detail
-constexpr size_t kMaxHitsPerProbe = 16;        // more = repetitive content, no signal
-
-inline uint32_t Px(const uint8_t* p) {
-  uint32_t v;
-  std::memcpy(&v, p, 4);
-  return v & 0x00ffffffu;
-}
+static_assert(kTileSize == kRunLength);  // a probe is a row of a tile
+constexpr size_t kMaxHitsPerProbe = 16;  // more = repetitive content, no signal
 
 inline const uint8_t* At(const ImageView& img, int32_t x, int32_t y) {
   return img.data + static_cast<size_t>(y) * img.stride + static_cast<size_t>(x) * 4;
 }
 
-uint64_t HashRow(const uint8_t* p) {
-  uint64_t h = 0;
-  for (int32_t i = 0; i < kTileSize; ++i) h = h * kBase + Px(p + i * 4);
-  return h;
-}
-
-struct Probe {
-  uint64_t hash;
-  int32_t x, y;  // where the row is in the current frame
-  size_t change;
-  std::vector<std::pair<int32_t, int32_t>> hits;  // positions in the previous frame
+struct Vector {
+  int32_t dx = 0, dy = 0;
+  friend auto operator<=>(const Vector&, const Vector&) = default;
 };
 
 bool SameRect(const ImageView& a, const Rect& ra, const ImageView& b, int32_t bx, int32_t by) {
@@ -70,6 +57,27 @@ std::vector<Rect> MergeRects(std::vector<Rect> rects) {
   return out;
 }
 
+// Which of `rows` rows of `bytes` bytes are the same at `a` and at `b`: bit y
+// for row y.
+uint64_t SameRows(const uint8_t* a, int32_t a_stride, const uint8_t* b, int32_t b_stride, int32_t rows, size_t bytes) {
+  uint64_t same = 0;
+  for (int32_t y = 0; y < rows; ++y, a += a_stride, b += b_stride) {
+    // (Of a size known here, memcmp is two comparisons and no call.)
+    const bool eq = bytes == 16 ? std::memcmp(a, b, 16) == 0 : std::memcmp(a, b, bytes) == 0;
+    same |= static_cast<uint64_t>(eq) << y;
+  }
+  return same;
+}
+
+// Of the runs of rows in `rows` (bit y: row y) those right below a row of
+// `from`, which has none in common with `rows`: a carry clears a run from its
+// first row to its last.
+uint64_t RunsBelow(uint64_t rows, uint64_t from) { return rows & ~(rows + (from << 1 & rows)); }
+// ... those right above one.
+uint64_t RunsAbove(uint64_t rows, uint64_t from) {
+  return __builtin_bitreverse64(RunsBelow(__builtin_bitreverse64(rows), __builtin_bitreverse64(from)));
+}
+
 }  // namespace
 
 std::vector<Move> DetectMoves(const ImageView& prev, const ImageView& cur,
@@ -83,72 +91,35 @@ std::vector<Move> DetectMoves(const ImageView& prev, const ImageView& cur,
     return {};
   }
 
-  // 1. Probes.
-  std::vector<Probe> probes;
-  for (size_t i = 0; i < changes.size(); ++i) {
-    const Rect& r = changes[i].rect;
-    if (r.w != kTileSize) continue;
-    int best = -1, best_y = 0;
-    for (int32_t y = r.y; y < r.bottom(); ++y) {
-      const uint8_t* p = At(cur, r.x, y);
-      int n = 0;
-      for (int32_t x = 1; x < r.w; ++x) n += Px(p + x * 4) != Px(p + (x - 1) * 4);
-      if (n > best) {
-        best = n;
-        best_y = y;
-      }
-    }
-    if (best < kMinTransitions) continue;
-    probes.push_back({HashRow(At(cur, r.x, best_y)), r.x, best_y, i, {}});
+  // 1. Probes: where they are in the current frame.
+  std::vector<std::pair<int32_t, int32_t>> probes;
+  std::vector<const uint8_t*> rows;
+  for (const TileChange& c : changes) {
+    if (c.rect.w != kTileSize) continue;
+    const int32_t y = MostDetailedRow(cur, c.rect);
+    if (y < 0) continue;
+    probes.emplace_back(c.rect.x, y);
+    rows.push_back(At(cur, c.rect.x, y));
   }
   if (probes.size() < 2) return {};
 
-  // 2. One rolling-hash pass over the previous frame. A bit filter rejects
-  // almost every position before the sorted probe list is searched.
-  std::vector<std::pair<uint64_t, size_t>> sorted;
-  sorted.reserve(probes.size());
-  for (size_t i = 0; i < probes.size(); ++i) sorted.emplace_back(probes[i].hash, i);
-  std::sort(sorted.begin(), sorted.end());
-  constexpr size_t kFilterBits = 1 << 16;
-  std::vector<uint64_t> filter(kFilterBits / 64, 0);
-  auto fbit = [](uint64_t h) { return static_cast<size_t>((h >> 20) & (kFilterBits - 1)); };
-  for (const auto& [h, i] : sorted) filter[fbit(h) / 64] |= 1ull << (fbit(h) % 64);
-
-  uint64_t base_pow = 1;  // kBase^(kTileSize-1)
-  for (int32_t i = 1; i < kTileSize; ++i) base_pow *= kBase;
-  for (int32_t y = 0; y < prev.height; ++y) {
-    const uint8_t* row = At(prev, 0, y);
-    uint64_t h = HashRow(row);
-    for (int32_t x = 0;; ++x) {
-      const size_t b = fbit(h);
-      if (filter[b / 64] & (1ull << (b % 64))) {
-        auto it = std::lower_bound(sorted.begin(), sorted.end(), std::make_pair(h, size_t{0}));
-        for (; it != sorted.end() && it->first == h; ++it) {
-          auto& hits = probes[it->second].hits;
-          if (hits.size() <= kMaxHitsPerProbe) hits.emplace_back(x, y);
-        }
-      }
-      if (x + kTileSize >= prev.width) break;
-      h = (h - Px(row + x * 4) * base_pow) * kBase + Px(row + (x + kTileSize) * 4);
-    }
+  // 2. Where they were in the previous frame: each place is a vote.
+  std::vector<Vector> votes;
+  for (const RunPlace& p : FindRuns(prev, rows, kMaxHitsPerProbe)) {
+    const auto [x, y] = probes[p.run];
+    if (p.x != x || p.y != y) votes.push_back({x - p.x, y - p.y});  // (else not a move)
   }
-
-  // 3. Votes, then exact verification per tile.
-  std::map<std::pair<int32_t, int32_t>, int> votes;
-  for (const auto& p : probes) {
-    if (p.hits.size() > kMaxHitsPerProbe) continue;
-    for (const auto& [hx, hy] : p.hits) {
-      if (hx == p.x && hy == p.y) continue;  // not a move
-      ++votes[{p.x - hx, p.y - hy}];
-    }
-  }
-  std::vector<std::pair<int, std::pair<int32_t, int32_t>>> ranked;
-  for (const auto& [v, n] : votes) {
-    if (n >= 2) ranked.push_back({n, v});
+  std::sort(votes.begin(), votes.end());
+  std::vector<std::pair<size_t, Vector>> ranked;
+  for (auto it = votes.begin(); it != votes.end();) {
+    const auto next = std::find_if(it, votes.end(), [&](const Vector& v) { return v != *it; });
+    if (next - it >= 2) ranked.emplace_back(next - it, *it);
+    it = next;
   }
   std::sort(ranked.begin(), ranked.end(), std::greater<>());
   if (ranked.size() > static_cast<size_t>(opts.max_vectors)) ranked.resize(opts.max_vectors);
 
+  // 3. Exact verification per tile.
   // Pieces of the screen each vector explains; merged into moves at the end.
   std::vector<std::vector<Rect>> pieces(ranked.size());
   for (size_t k = 0; k < ranked.size(); ++k) {
@@ -172,66 +143,58 @@ std::vector<Move> DetectMoves(const ImageView& prev, const ImageView& cur,
     const auto [dx, dy] = ranked.front().second;
     constexpr int32_t kStrip = 4;
     std::vector<Rect>& partial = pieces.front();
-    std::vector<char> kind;  // per strip row: 'M' moved, 'U' unchanged, 'X' new
     for (size_t i = 0; i < changes.size(); ++i) {
       if (moved[i]) continue;
       const Rect& r = changes[i].rect;
       const int32_t strips = (r.w + kStrip - 1) / kStrip;
-      kind.assign(static_cast<size_t>(strips) * r.h, 'X');
+      // The rows of the tile that would have come from inside the picture.
+      const int32_t y0 = std::clamp(dy - r.y, 0, r.h), y1 = std::clamp(prev.height + dy - r.y, y0, r.h);
+      const uint64_t all = ~0ull >> (kTileSize - r.h);
+      uint64_t came[kTileSize / kStrip], fresh[kTileSize / kStrip];  // per strip: rows that moved, that are new
       int n_moved = 0, n_new = 0;
-      for (int32_t s = 0; s < strips; ++s) {
-        const int32_t x0 = r.x + s * kStrip;
-        const int32_t sw = std::min(kStrip, r.right() - x0);
-        const int32_t sx = x0 - dx;
+      for (int32_t s = 0; s < strips && n_new * 2 <= strips * r.h; ++s) {
+        const int32_t x = r.x + s * kStrip, sx = x - dx;
+        const int32_t sw = std::min(kStrip, r.right() - x);
         const size_t bytes = static_cast<size_t>(sw) * 4;
-        for (int32_t y = 0; y < r.h; ++y) {
-          const int32_t cy = r.y + y, sy = cy - dy;
-          const bool m = sx >= 0 && sx + sw <= prev.width && sy >= 0 && sy < prev.height &&
-                         std::memcmp(At(cur, x0, cy), At(prev, sx, sy), bytes) == 0;
-          const bool u = std::memcmp(At(cur, x0, cy), At(prev, x0, cy), bytes) == 0;
-          kind[static_cast<size_t>(s) * r.h + y] = m && u ? 'B' : m ? 'M' : u ? 'U' : 'X';
+        const uint64_t stayed = SameRows(At(cur, x, r.y), cur.stride, At(prev, x, r.y), prev.stride, r.h, bytes);
+        uint64_t shifted = 0;
+        if (sx >= 0 && sx + sw <= prev.width && y0 < y1) {
+          shifted = SameRows(At(cur, x, r.y + y0), cur.stride, At(prev, sx, r.y + y0 - dy), prev.stride, y1 - y0, bytes)
+                    << y0;
         }
         // Rows that match both ways (blank rows) join the run next to them,
-        // so a static header stays static and a moving page stays one move.
-        char* col = &kind[static_cast<size_t>(s) * r.h];
-        for (int32_t y = 0; y < r.h;) {
-          if (col[y] != 'B') {
-            ++y;
-            continue;
-          }
-          int32_t e = y;
-          while (e < r.h && col[e] == 'B') ++e;
-          char fill = 'U';
-          if (y > 0 && col[y - 1] != 'X') {
-            fill = col[y - 1];
-          } else if (e < r.h && (col[e] == 'M' || col[e] == 'U')) {
-            fill = col[e];
-          }
-          std::fill(col + y, col + e, fill);
-          y = e;
-        }
-        for (int32_t y = 0; y < r.h; ++y) {
-          n_moved += col[y] == 'M';
-          n_new += col[y] == 'X';
-        }
+        // so a static header stays static and a moving page stays one move:
+        // the one above, or the one below if that is new (or there is none).
+        const uint64_t both = shifted & stayed, only_shifted = shifted & ~stayed;
+        const uint64_t open = both & ~RunsBelow(both, shifted ^ stayed);
+        came[s] = only_shifted | RunsBelow(both, only_shifted) | RunsAbove(open, only_shifted);
+        fresh[s] = all & ~(shifted | stayed);
+        n_moved += std::popcount(came[s]);
+        n_new += std::popcount(fresh[s]);
       }
       if (n_moved == 0 || n_new * 2 > strips * r.h) continue;  // not worth splitting
       moved[i] = true;
-      std::vector<Rect> res;
-      for (int32_t s = 0; s < strips; ++s) {
-        const int32_t x0 = r.x + s * kStrip;
-        const int32_t sw = std::min(kStrip, r.right() - x0);
-        const char* col = &kind[static_cast<size_t>(s) * r.h];
-        for (int32_t y = 0; y < r.h;) {
-          int32_t e = y;
-          while (e < r.h && col[e] == col[y]) ++e;
-          const Rect run{x0, r.y + y, sw, e - y};
-          if (col[y] == 'M') partial.push_back(run);
-          if (col[y] == 'X') res.push_back(run);
-          y = e;
+      // The runs of rows as rects; a strip with the same rows as the one
+      // before it widens that one's.
+      auto add = [&](const uint64_t* rows_of, std::vector<Rect>& out) {
+        size_t before = out.size();
+        for (int32_t s = 0; s < strips; ++s) {
+          const int32_t x = r.x + s * kStrip, sw = std::min(kStrip, r.right() - x);
+          if (s > 0 && rows_of[s] == rows_of[s - 1]) {
+            for (size_t k = before; k < out.size(); ++k) out[k].w += sw;
+            continue;
+          }
+          before = out.size();
+          for (uint64_t left = rows_of[s]; left != 0; left &= left + (left & (0 - left))) {
+            const int y = std::countr_zero(left);
+            out.push_back({x, r.y + y, sw, std::countr_one(left >> y)});
+          }
         }
-      }
-      // Join strips that ended up with the same rows.
+      };
+      add(came, partial);
+      std::vector<Rect> res;
+      add(fresh, res);
+      // Join strips that ended up with some of the same rows.
       std::sort(res.begin(), res.end(), [](const Rect& a, const Rect& b) {
         return a.y != b.y ? a.y < b.y : a.x < b.x;
       });
