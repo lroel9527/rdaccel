@@ -40,16 +40,6 @@ void Multitone(int64_t first, size_t frames, double amplitude, float* out) {
   }
 }
 
-void Sweep(int64_t first, size_t frames, size_t length, double amplitude, float* out) {
-  const double f0 = 20, f1 = 20'000, dur = static_cast<double>(length) / kSampleRate;
-  const double k = std::log(f1 / f0);
-  for (size_t i = 0; i < frames; ++i) {
-    const double t = static_cast<double>((first + static_cast<int64_t>(i)) % static_cast<int64_t>(length)) / kSampleRate;
-    const double phase = 2 * M_PI * f0 * dur / k * (std::exp(t / dur * k) - 1);
-    out[2 * i] = out[2 * i + 1] = static_cast<float>(amplitude * std::sin(phase));
-  }
-}
-
 void Noise(uint32_t seed, size_t frames, double amplitude, float* out) {
   uint32_t s = seed * 2654435761u + 1;
   for (size_t i = 0; i < 2 * frames; ++i) {

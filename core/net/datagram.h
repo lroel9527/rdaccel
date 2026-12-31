@@ -77,9 +77,7 @@ struct LinkStats {
 std::pair<std::unique_ptr<DatagramSocket>, std::unique_ptr<DatagramSocket>> MakeSimulatedLink(
     const LinkConditions& a_to_b, const LinkConditions& b_to_a);
 
-// UDP. Listen waits until the first datagram arrives and then talks only to
-// its sender (that first datagram is delivered too).
-std::unique_ptr<DatagramSocket> ListenUdpSocket(uint16_t port, std::string* error);
+// UDP.
 std::unique_ptr<DatagramSocket> ConnectUdpSocket(const std::string& host, uint16_t port,
                                                  std::string* error);
 // Binds and returns at once (IPv6 dual-stack where available); the first

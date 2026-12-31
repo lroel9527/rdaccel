@@ -52,7 +52,7 @@ class Link {
     std::function<void(LinkState, LinkError)> on_state;
     std::function<void(uint32_t type, std::span<const uint8_t> payload)> on_message;
     // Host: decoded control and input messages Link does not consume
-    // (InputEvent, KeyframeRequest, Feedback).
+    // (InputEvent, KeyframeRequest).
     std::function<void(const proto::Message&)> on_other;
     // Viewer: raw bytes for the session (control, video, cursor).
     std::function<void(transport::Channel, std::span<const uint8_t>)> on_raw;

@@ -656,6 +656,8 @@ struct HostStats {
   uint64_t audio_frames_gated = 0;  // not sent: silence
   uint64_t audio_red_bytes = 0;
   uint64_t audio_dropped_stale = 0;
+  uint64_t wire_bytes_sent = 0;  // everything on the socket, for the current viewer (3.10)
+  uint64_t wire_bytes_received = 0;
 };
 
 // Sound (1.13; rda_host_start_audio).
@@ -958,6 +960,8 @@ class Host {
     o.audio_frames_gated = s.audio_frames_gated;
     o.audio_red_bytes = s.audio_red_bytes;
     o.audio_dropped_stale = s.audio_dropped_stale;
+    o.wire_bytes_sent = s.wire_bytes_sent;
+    o.wire_bytes_received = s.wire_bytes_received;
     return o;
   }
 
@@ -1007,6 +1011,8 @@ struct ViewerStats {
   int32_t audio_target_ms = 0;
   int32_t audio_drift_ppm = 0;
   int32_t av_offset_ms = 0;
+  uint64_t wire_bytes_sent = 0;  // everything on the socket (3.10)
+  uint64_t wire_bytes_received = 0;
 };
 
 // Handlers run on the transport thread, one at a time (on_state may also
@@ -1167,7 +1173,8 @@ class Viewer {
     if (rda_viewer_get_stats(v_, &s) != RDA_OK) return {};
     return {s.frames_decoded,  s.decode_errors,   s.bytes_received,  s.decode_us_total, s.keyframe_requests,
             s.audio_packets,   s.audio_bytes,     s.audio_lost,      s.audio_late,      s.audio_underruns,
-            s.audio_buffer_ms, s.audio_target_ms, s.audio_drift_ppm, s.av_offset_ms};
+            s.audio_buffer_ms, s.audio_target_ms, s.audio_drift_ppm, s.av_offset_ms,
+            s.wire_bytes_sent, s.wire_bytes_received};
   }
 
   // The host's sound (rda_viewer_read_audio): exactly `frames` stereo

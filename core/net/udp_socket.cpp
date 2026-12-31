@@ -21,11 +21,9 @@ std::string Errno(const char* what) { return std::string(what) + ": " + std::str
 
 class UdpSocket final : public DatagramSocket {
  public:
-  // `first` is a datagram already read from `fd`. An unconnected `fd` gets
-  // connected to whoever sends the first datagram; until then sends are
-  // dropped.
-  UdpSocket(int fd, std::vector<uint8_t> first, bool connected, bool first_sender = false)
-      : fd_(fd), first_(std::move(first)), connected_(connected), first_sender_(first_sender) {
+  // An unconnected `fd` gets connected to whoever sends the first datagram;
+  // until then sends are dropped.
+  UdpSocket(int fd, bool connected) : fd_(fd), connected_(connected), first_sender_(!connected) {
     int buf = 4 << 20;  // room for bursts at high bitrates
     ::setsockopt(fd_, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
     ::setsockopt(fd_, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
@@ -86,12 +84,11 @@ class UdpSocket final : public DatagramSocket {
     }
     const int fd = fd_;
     fd_ = -1;
-    return std::make_unique<UdpSocket>(fd, std::vector<uint8_t>{}, false, true);
+    return std::make_unique<UdpSocket>(fd, false);
   }
 
  private:
   void Run() {
-    if (!first_.empty()) receiver_(first_);
     std::vector<uint8_t> buf(65536);
     while (!closed_) {
       pollfd p{fd_, POLLIN, 0};
@@ -135,7 +132,6 @@ class UdpSocket final : public DatagramSocket {
   int fd_;
   bool ipv6_ = false;
   TrafficClass class_ = TrafficClass::kInteractive;
-  std::vector<uint8_t> first_;
   std::atomic<bool> connected_;
   const bool first_sender_;  // the peer is whoever sends first (NextPeer works)
   std::atomic<bool> closed_{false};
@@ -145,39 +141,6 @@ class UdpSocket final : public DatagramSocket {
 };
 
 }  // namespace
-
-std::unique_ptr<DatagramSocket> ListenUdpSocket(uint16_t port, std::string* error) {
-  const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
-  if (fd < 0) {
-    if (error) *error = Errno("socket");
-    return nullptr;
-  }
-  int one = 1;
-  ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_ANY);
-  addr.sin_port = htons(port);
-  if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-    if (error) *error = Errno("bind");
-    ::close(fd);
-    return nullptr;
-  }
-  std::vector<uint8_t> first(65536);
-  sockaddr_storage peer{};
-  socklen_t len = sizeof(peer);
-  ssize_t n;
-  do {
-    n = ::recvfrom(fd, first.data(), first.size(), 0, reinterpret_cast<sockaddr*>(&peer), &len);
-  } while (n < 0 && errno == EINTR);
-  if (n < 0 || ::connect(fd, reinterpret_cast<sockaddr*>(&peer), len) < 0) {
-    if (error) *error = Errno("recvfrom/connect");
-    ::close(fd);
-    return nullptr;
-  }
-  first.resize(static_cast<size_t>(n));
-  return std::make_unique<UdpSocket>(fd, std::move(first), true);
-}
 
 std::unique_ptr<DatagramSocket> BindUdpSocket(uint16_t port, std::string* error) {
   const int fd = ::socket(AF_INET6, SOCK_DGRAM, 0);
@@ -213,7 +176,7 @@ std::unique_ptr<DatagramSocket> BindUdpSocket(uint16_t port, std::string* error)
     ::close(s);
     return nullptr;
   }
-  return std::make_unique<UdpSocket>(s, std::vector<uint8_t>{}, false, true);
+  return std::make_unique<UdpSocket>(s, false);
 }
 
 std::unique_ptr<DatagramSocket> UdpSocketFromFd(int fd, std::string* error) {
@@ -226,7 +189,7 @@ std::unique_ptr<DatagramSocket> UdpSocketFromFd(int fd, std::string* error) {
   sockaddr_storage peer{};
   socklen_t len = sizeof(peer);
   const bool connected = ::getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &len) == 0;
-  return std::make_unique<UdpSocket>(fd, std::vector<uint8_t>{}, connected, !connected);
+  return std::make_unique<UdpSocket>(fd, connected);
 }
 
 std::unique_ptr<DatagramSocket> ConnectUdpSocket(const std::string& host, uint16_t port,
@@ -253,7 +216,7 @@ std::unique_ptr<DatagramSocket> ConnectUdpSocket(const std::string& host, uint16
     if (error) *error = Errno("connect");
     return nullptr;
   }
-  return std::make_unique<UdpSocket>(fd, std::vector<uint8_t>{}, true);
+  return std::make_unique<UdpSocket>(fd, true);
 }
 
 }  // namespace rdacore::net

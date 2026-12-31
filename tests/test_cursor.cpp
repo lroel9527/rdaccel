@@ -32,7 +32,7 @@ class Wire final : public transport::ITransport {
   std::vector<proto::Message> msgs;
 };
 
-constexpr size_t kPos = 5, kShape = 6;  // indices in proto::Message
+constexpr size_t kPos = 4, kShape = 5;  // indices in proto::Message
 
 CursorImage Arrow(uint8_t shade, int32_t size = 32) {
   CursorImage c;

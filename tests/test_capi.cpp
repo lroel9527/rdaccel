@@ -865,6 +865,41 @@ TEST(CApi, KeyboardInputSources) {
   EXPECT_EQ(rda_injector_set_text_passthrough_source(nullptr, "x"), RDA_ERR_INVALID_ARG);
 }
 
+TEST(CApi, WireBytesAreEverythingOnTheSocket) {
+  rda_network_conditions c;
+  rda_network_conditions_default(&c);
+  c.delay_ms = 5;
+  rda_transport *a = nullptr, *b = nullptr;
+  ASSERT_EQ(rda_simulated_network_create(&c, &c, 1, &a, &b), RDA_OK);
+  rda_viewer* v = nullptr;
+  ASSERT_EQ(rda_viewer_create(b, nullptr, &v), RDA_OK) << rda_last_error();
+  rda_host* h = nullptr;
+  ASSERT_EQ(rda_host_create(a, nullptr, &h), RDA_OK) << rda_last_error();
+  ASSERT_TRUE(WaitUntil([&] { return rda_host_get_state(h) == RDA_STATE_CONNECTED; }));
+  std::vector<uint8_t> px(static_cast<size_t>(kW) * kH * 4);
+  for (int i = 0; i < 10; ++i) {
+    ASSERT_EQ(rda_test_pattern_render(i, kW, kH, px.data(), 0, nullptr, 0, nullptr), RDA_OK);
+    const rda_image img{px.data(), kW, kH, kW * 4};
+    ASSERT_EQ(rda_host_submit_frame(h, &img, rda_now_us(), nullptr, 0), RDA_OK) << rda_last_error();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  rda_host_stats hs{};
+  rda_viewer_stats vs{};
+  hs.struct_size = sizeof(hs);
+  vs.struct_size = sizeof(vs);
+  // Nothing is lost on this path: once nothing is under way, one end has taken
+  // from its socket exactly what the other has handed to its own.
+  EXPECT_TRUE(WaitUntil([&] {
+    rda_host_get_stats(h, &hs);
+    rda_viewer_get_stats(v, &vs);
+    return hs.wire_bytes_sent > 0 && vs.wire_bytes_sent > 0 && hs.wire_bytes_sent == vs.wire_bytes_received &&
+           vs.wire_bytes_sent == hs.wire_bytes_received;
+  }));
+  EXPECT_GT(hs.wire_bytes_sent, hs.bytes_sent);  // headers and acknowledgements on top
+  rda_viewer_destroy(v);
+  rda_host_destroy(h);
+}
+
 // ---- sound (1.13) -----------------------------------------------------------
 
 namespace {

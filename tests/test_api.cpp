@@ -374,6 +374,25 @@ TEST(PublicApi, AdaptsToASlowNetwork) {
   EXPECT_LT(worst_late_us, 1'000'000u);
 }
 
+TEST(PublicApi, StatisticsOfAStillScreenAreOfNow) {
+  // Up to 3.9 the path's numbers were those of the last frame sent: with none
+  // since the viewer came (or for minutes, on a still screen) they stood still.
+  auto [host_end, viewer_end] = rdaccel::CreateSimulatedNetwork({.delay_ms = 15}, {.delay_ms = 15});
+  std::string err;
+  auto viewer = rdaccel::Viewer::Create(std::move(viewer_end), {}, &err);
+  ASSERT_TRUE(viewer) << err;
+  rdaccel::Host host(std::move(host_end), {});
+  rdaccel::HostStats st;
+  for (int i = 0; i < 300 && st.rtt_us == 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    st = host.stats();
+  }
+  EXPECT_EQ(st.frames_captured, 0u);
+  EXPECT_GT(st.rtt_us, 25'000u);
+  EXPECT_GT(st.packets_sent, 0u);
+  EXPECT_GT(st.bandwidth_estimate_bps, 0);
+}
+
 TEST(PublicApi, CursorTravelsOnItsOwnChannel) {
   auto [host_end, viewer_end] = rdaccel::CreateLocalPipe();
   std::mutex mu;
@@ -904,9 +923,9 @@ void ServesViewersOneAfterAnother(uint16_t port) {
   const std::vector<uint8_t> key(32, 0x3c);
   rdaccel::HostConfig cfg;
   cfg.encryption_key = key;
+  StateLog log;  // before the host, which calls it until it is gone
   rdaccel::Host host(rdaccel::BindUdp(port, &err), cfg);
   ASSERT_TRUE(host.ok()) << err;
-  StateLog log;
   log.Attach(host);
   uint64_t encoded = 0;
   for (int round = 0; round < 3; ++round) {
@@ -932,9 +951,9 @@ TEST(PublicApi, WrongKeyOrRefusedViewerDoesNotEndTheHost) {
   rdaccel::HostConfig cfg;
   cfg.encryption_key = key;
   cfg.auth = [](std::span<const uint8_t> t) { return std::string(t.begin(), t.end()) == "1234"; };
+  StateLog log;  // before the host, which calls it until it is gone
   rdaccel::Host host(rdaccel::BindUdp(47323, &err), cfg);
   ASSERT_TRUE(host.ok()) << err;
-  StateLog log;
   log.Attach(host);
   {
     auto wrong_key = Connect(47323, std::vector<uint8_t>(32, 0x4e), {'1', '2', '3', '4'});
@@ -958,9 +977,9 @@ TEST(PublicApi, StraySendersDoNotTakeTheViewersPlace) {
   rdaccel::HostConfig cfg;
   cfg.allow_plaintext = true;
   cfg.peer_timeout_ms = 400;
+  StateLog log;  // before the host, which calls it until it is gone
   rdaccel::Host host(rdaccel::BindUdp(47324, &err), cfg);
   ASSERT_TRUE(host.ok()) << err;
-  StateLog log;
   log.Attach(host);
   auto send_raw = [](std::vector<uint8_t> bytes) {
     const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);

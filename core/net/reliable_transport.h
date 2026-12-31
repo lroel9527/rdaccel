@@ -23,11 +23,12 @@
 //     fills the bottleneck buffer (latency stays near the base RTT) nor
 //     backs off on random loss.
 //   * Forward error correction (net/fec.h): on long, lossy paths a parity
-//     packet follows every few data packets, and the end of every burst, so
-//     the receiver rebuilds a single lost packet at once instead of waiting
-//     a round trip for its resend. A rebuilt packet is acknowledged as
-//     received; resends stay the fallback. Off where loss is rare or the
-//     round trip short (a resend is quick there).
+//     packet follows every few data packets, or half a round trip (at most
+//     100 ms) after the first of them, or the end of a burst where more is
+//     lost or nothing else is about to follow, so the receiver rebuilds a
+//     single lost packet instead of waiting a round trip for its resend. A
+//     rebuilt packet is acknowledged as received; resends stay the fallback.
+//     Off where loss is rare or the round trip short (a resend is quick there).
 //   * Datagrams (SendDatagram, 1.13; for sound): never resent, sent ahead of
 //     every channel without waiting for the window or the pacer (they are a
 //     few percent of the traffic, and a queue would only be jitter), but
@@ -82,7 +83,10 @@ class ReliableTransport final : public transport::ITransport {
   std::unique_ptr<transport::ITransport> NextPeer(std::string* error) override;
 
  private:
+  // How an end closes: the host waits until its last control bytes are
+  // acknowledged (300 ms at most), the viewer sends them twice and goes.
   void Linger();
+  void SendControlTwice();
   static constexpr int kChannels = kChannelCount;
 
   struct SendStream {
@@ -112,6 +116,7 @@ class ReliableTransport final : public transport::ITransport {
   void OnDatagram(std::span<const uint8_t> d);
   void HandleAck(std::span<const uint8_t> payload, uint64_t now);
   // Lock held for all of these.
+  void Put(std::span<const uint8_t> datagram, TrafficClass cls = TrafficClass::kInteractive);  // on the socket
   bool SendOne(uint64_t now);
   void SendAck(uint64_t now);
   // Sends the queued datagrams (and drops the stale ones).
@@ -129,7 +134,10 @@ class ReliableTransport final : public transport::ITransport {
   void TryRecover(uint64_t now, Deliveries& deliver);
   // Sending (lock held).
   void SendParity(uint64_t now);
+  // When the group being collected is closed, full or not.
+  uint64_t FecDue() const;
   void UpdateFec(uint64_t now);
+  uint64_t LostForReal() const;
   void ReleaseAcked(SendStream& s);
   void OnRateSample(const SentPacket& p, uint64_t now);
   // An acknowledged packet of the burst being followed (or of a newer one,
@@ -166,6 +174,7 @@ class ReliableTransport final : public transport::ITransport {
   };
   std::deque<QueuedDatagram> datagrams_;
   uint64_t datagrams_sent_ = 0, datagram_bytes_sent_ = 0, datagrams_dropped_ = 0;
+  uint64_t wire_bytes_sent_ = 0, wire_bytes_received_ = 0;  // everything on the socket
 
   // Sending.
   SendStream out_[kChannels];
@@ -202,12 +211,14 @@ class ReliableTransport final : public transport::ITransport {
   // (0 = off), and what decides it.
   fec::Parity fec_group_;
   size_t fec_n_ = 0;
+  uint64_t fec_due_ = 0;    // the group waits for more packets until then
+  bool fec_alone_ = false;  // the burst being sent came after a pause
   // Parities may take at most kFecShare of the estimated bandwidth, and
   // nothing while the path is full (a queue at the bottleneck, or our own
   // data waiting): a token bucket in bytes.
   double fec_tokens_ = 0;
   uint64_t fec_tokens_time_ = 0;
-  // Overflow guard: a parity after every burst can push a nearly full path
+  // Overflow guard: parities for groups that are not full can push a nearly full path
   // over (the bandwidth estimate cannot tell: ~1 Mbps on 1 and on 4 Mbps
   // paths while the sender is application limited). When the loss rate
   // climbs well above what it was when FEC went on, only full groups are
@@ -222,6 +233,7 @@ class ReliableTransport final : public transport::ITransport {
   uint64_t fec_parity_sent_ = 0;
   uint64_t peer_fec_recovered_ = 0;  // the peer's count of our packets it rebuilt
   uint64_t fec_check_time_ = 0, fec_check_sent_ = 0, fec_check_lost_ = 0;
+  uint64_t fec_low_ = 0;           // the lowest LostForReal() since the last check
   double fec_loss_ = 0;            // recent loss rate, rebuilt packets included
   uint64_t fec_hold_until_ = 0;    // stays on until then once it went on
   // Receiving: recent data bodies (to rebuild from), parities still useful.

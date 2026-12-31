@@ -26,8 +26,6 @@ void Sine(int64_t first, size_t frames, double hz, double amplitude, float* out,
 // 110 Hz to 15 kHz, summed and scaled to `amplitude` peak; slightly different
 // phases left and right.
 void Multitone(int64_t first, size_t frames, double amplitude, float* out);
-// Logarithmic sweep from 20 Hz to 20 kHz over `length` frames.
-void Sweep(int64_t first, size_t frames, size_t length, double amplitude, float* out);
 // Uniform white noise of peak `amplitude`, both channels independent.
 void Noise(uint32_t seed, size_t frames, double amplitude, float* out);
 

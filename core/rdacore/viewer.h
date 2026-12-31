@@ -40,6 +40,10 @@ struct ViewerStats {
   int32_t audio_target_ms = 0;
   int32_t audio_drift_ppm = 0;
   int32_t av_offset_ms = 0;  // sound delay less picture delay; > 0: the sound is later
+  // Everything on the socket either way (as HostStats; there from the host's
+  // side). Zero unless the transport measures the path (UDP).
+  uint64_t wire_bytes_sent = 0;
+  uint64_t wire_bytes_received = 0;
 };
 
 struct ViewerHandlers {

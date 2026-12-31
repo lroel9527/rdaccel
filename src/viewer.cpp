@@ -189,6 +189,10 @@ std::string Viewer::decoder_name() const { return impl_->session->decoder_name()
 
 ViewerStats Viewer::stats() const {
   ViewerStats st = impl_->session->stats();
+  if (TransportStats path; impl_->transport && impl_->transport->GetStats(&path)) {
+    st.wire_bytes_sent = path.wire_bytes_sent;
+    st.wire_bytes_received = path.wire_bytes_received;
+  }
 #if RDACCEL_HAVE_AUDIO
   if (impl_->audio) {
     const auto a = impl_->audio->stats();

@@ -201,13 +201,7 @@ void Receiver::Drain(uint64_t now) {
     if (!p) continue;
     ++packets_;
     bytes_ += s.len;
-    // Unwrap ts against the last one.
-    int64_t ts = p->ts;
-    if (have_ts_) {
-      ts = last_ts_ + static_cast<int32_t>(p->ts - static_cast<uint32_t>(last_ts_));
-    }
-    have_ts_ = true;
-    last_ts_ = ts;
+    const int64_t ts = unwrap_.Unwrap(p->ts);
     last_arrival_ = std::max(last_arrival_, s.arrival);
     NoteDelay(ts, s.arrival);
     if (p->clock()) {

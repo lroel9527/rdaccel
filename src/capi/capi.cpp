@@ -1026,6 +1026,8 @@ rda_status rda_host_get_stats(const rda_host* h, rda_host_stats* out) {
   c.audio_frames_gated = s.audio_frames_gated;
   c.audio_red_bytes = s.audio_red_bytes;
   c.audio_dropped_stale = s.audio_dropped_stale;
+  c.wire_bytes_sent = s.wire_bytes_sent;
+  c.wire_bytes_received = s.wire_bytes_received;
   if (!WriteStruct(c, out)) return Fail(RDA_ERR_INVALID_ARG, "out needs struct_size");
   return RDA_OK;
   RDA_GUARD_END
@@ -1341,6 +1343,8 @@ rda_status rda_viewer_get_stats(const rda_viewer* v, rda_viewer_stats* out) {
   c.audio_target_ms = s.audio_target_ms;
   c.audio_drift_ppm = s.audio_drift_ppm;
   c.av_offset_ms = s.av_offset_ms;
+  c.wire_bytes_sent = s.wire_bytes_sent;
+  c.wire_bytes_received = s.wire_bytes_received;
   if (!WriteStruct(c, out)) return Fail(RDA_ERR_INVALID_ARG, "out needs struct_size");
   return RDA_OK;
   RDA_GUARD_END

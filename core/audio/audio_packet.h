@@ -61,7 +61,6 @@ std::optional<Packet> ParsePacket(std::span<const uint8_t> bytes);
 class TsUnwrapper {
  public:
   int64_t Unwrap(uint32_t ts);
-  void Reset() { have_ = false; }
 
  private:
   bool have_ = false;

@@ -59,16 +59,16 @@ inline constexpr uint64_t kCapSharpCursor = 1024;
 inline constexpr uint64_t kCapsAll = kCapMessages | kCapTextInput | kCapContextTiles | kCapContextTiles64 | kCapBulk |
                                      kCapInputMessages | kCapMagnify | kCapTrackpad;
 
+// 5 and 9 were CopyRect and Feedback, which no released version sent: do not
+// use them again, versions up to 3.9 still read them as those.
 enum class MsgType : uint8_t {
   kHello = 1,
   kFrameBegin = 2,
   kVideoData = 3,
   kFrameEnd = 4,
-  kCopyRect = 5,
   kCursorPos = 6,
   kCursorShape = 7,
   kInputEvent = 8,
-  kFeedback = 9,
   kLosslessData = 10,
   kKeyframeRequest = 11,
   kViewerHello = 12,
@@ -193,16 +193,6 @@ struct LosslessData {
 // most kTileSize x kTileSize pixels.
 inline constexpr uint32_t kTileCacheSlots = 1024;
 
-// Copy an already-displayed rectangle by (dx, dy). Used for scrolling and
-// window moves (M1+).
-struct CopyRect {
-  uint64_t frame_id = 0;
-  Rect src;
-  int32_t dx = 0;
-  int32_t dy = 0;
-  friend bool operator==(const CopyRect&, const CopyRect&) = default;
-};
-
 // Cursor messages travel on their own channel (transport::Channel::kCursor),
 // so a big video frame never delays the pointer.
 struct CursorPos {
@@ -234,14 +224,6 @@ struct CursorShape {
 using InputKind = rdacore::InputKind;
 using InputEvent = rdacore::InputEvent;
 
-// Viewer -> host: one entry per presented frame.
-struct Feedback {
-  uint64_t frame_id = 0;
-  uint64_t receive_time_us = 0;  // viewer clock
-  uint64_t present_time_us = 0;
-  friend bool operator==(const Feedback&, const Feedback&) = default;
-};
-
 // Viewer -> host, on the control channel: the viewer cannot decode the
 // stream (a decoder error, or it missed the start) and needs a full refresh.
 struct KeyframeRequest {
@@ -249,9 +231,9 @@ struct KeyframeRequest {
   friend bool operator==(const KeyframeRequest&, const KeyframeRequest&) = default;
 };
 
-using Message = std::variant<Hello, FrameBegin, VideoData, FrameEnd, CopyRect, CursorPos,
-                             CursorShape, InputEvent, Feedback, LosslessData, KeyframeRequest,
-                             ViewerHello, Ping, Goodbye, AppMessage, Welcome>;
+using Message = std::variant<Hello, FrameBegin, VideoData, FrameEnd, CursorPos, CursorShape,
+                             InputEvent, LosslessData, KeyframeRequest, ViewerHello, Ping,
+                             Goodbye, AppMessage, Welcome>;
 
 // Serializes one message including its type and length header.
 std::vector<uint8_t> Encode(const Message& msg);

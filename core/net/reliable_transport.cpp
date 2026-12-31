@@ -22,6 +22,14 @@ constexpr size_t kMaxPendingParities = 256;
 constexpr uint64_t kFecMinRtt = 40'000;     // below it a resend is quick enough
 constexpr uint64_t kFecHoldUs = 10'000'000;
 constexpr double kFecShare = 0.3;
+// A group waits for more packets to share its parity, at most this long and
+// at most half a round trip: what was lost is then still rebuilt well before
+// a resend could bring it.
+constexpr uint64_t kFecWaitUs = 100'000;
+// Where more is lost the wait would be felt too often: at the end of a burst a
+// group is closed at once if this many of its packets are lost on average
+// (from 4 packets on at 0.5% loss, every burst from 2% up).
+constexpr double kFecWorth = 0.02;
 
 // Room for the data header: type, packet number, channel, offset.
 constexpr size_t kMaxPayload = kMaxDatagram - 24;
@@ -99,7 +107,11 @@ ReliableTransport::ReliableTransport(std::unique_ptr<DatagramSocket> socket, Rel
 }
 
 ReliableTransport::~ReliableTransport() {
-  Linger();
+  if (opt_.client) {
+    SendControlTwice();
+  } else {
+    Linger();
+  }
   Close();
   if (worker_.joinable()) worker_.join();
 }
@@ -115,6 +127,23 @@ void ReliableTransport::Linger() {
     lock.unlock();
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
     lock.lock();
+  }
+}
+
+void ReliableTransport::SendControlTwice() {
+  // What the viewer still has to say on the control channel (a Goodbye) leaves
+  // twice, whatever the window and the pacer allow. Nobody waits for the
+  // acknowledgement as the host does: a viewer is closed on its application's
+  // main thread, where a round trip is a window that hangs. If both are lost,
+  // the host finds out by the viewer's silence.
+  constexpr int kControl = static_cast<int>(transport::Channel::kControl);
+  std::lock_guard<std::mutex> lock(mu_);
+  if (closed_ || !heard_peer_) return;
+  SendStream& control = out_[kControl];
+  for (int copy = 0; copy < 2; ++copy) {
+    if (copy > 0) AddRange(control.resend, control.base, control.base + control.buf.size());
+    while (ChannelQueued(kControl) > 0 && SendOne(Now())) {
+    }
   }
 }
 
@@ -176,6 +205,11 @@ void ReliableTransport::SetDatagramReceiver(DatagramFn fn) {
   datagram_receiver_ = std::move(fn);
 }
 
+void ReliableTransport::Put(std::span<const uint8_t> datagram, TrafficClass cls) {
+  wire_bytes_sent_ += datagram.size();
+  socket_->Send(datagram, cls);
+}
+
 void ReliableTransport::SendDatagrams(uint64_t now, bool can_send) {
   while (!datagrams_.empty() && now - std::min(now, datagrams_.front().time) > kDatagramMaxWaitUs) {
     datagrams_.pop_front();
@@ -191,7 +225,7 @@ void ReliableTransport::SendDatagrams(uint64_t now, bool can_send) {
     const auto& bytes = datagrams_.front().bytes;
     d.insert(d.end(), bytes.begin(), bytes.end());
     datagrams_.pop_front();
-    socket_->Send(d, TrafficClass::kInteractive);
+    Put(d);
     ++packets_sent_;
     ++datagrams_sent_;
     datagram_bytes_sent_ += d.size();
@@ -247,6 +281,8 @@ bool ReliableTransport::GetStats(TransportStats* out) const {
   out->datagrams_sent = datagrams_sent_;
   out->datagram_bytes_sent = datagram_bytes_sent_;
   out->datagrams_dropped = datagrams_dropped_;
+  out->wire_bytes_sent = wire_bytes_sent_;
+  out->wire_bytes_received = wire_bytes_received_;
   out->bandwidth_settled = mode_ != Mode::kStartup;
   out->path_queued = PathQueued();
   return true;
@@ -409,11 +445,12 @@ void ReliableTransport::Run() {
     const uint64_t now = Now();
     if (opt_.client && !heard_peer_ && now >= next_hello_) {
       const uint8_t hello = kHello;
-      socket_->Send({&hello, 1});
+      Put({&hello, 1});
       next_hello_ = now + 100'000;
     }
     if (ack_pending_ > 0 && now >= ack_deadline_) SendAck(now);
     UpdateFec(now);
+    if (now >= FecDue()) SendParity(now);
     if (loss_time_ != 0 && now >= loss_time_) DetectLosses(now);
 
     // Probe timeout: nothing acknowledged for too long. Resend the oldest
@@ -466,6 +503,7 @@ void ReliableTransport::Run() {
     }
     if (opt_.client && !heard_peer_) wake = std::min(wake, next_hello_);
     if (!datagrams_.empty()) wake = std::min(wake, datagrams_.front().time + kDatagramMaxWaitUs + 1);
+    wake = std::min(wake, FecDue());
     const bool have_data = can_send && SendableBytes() > 0;
     if (have_data && opt_.congestion_control && bytes_in_flight_ + kMaxDatagram <= Cwnd()) {
       wake = std::min(wake, next_send_time_);
@@ -558,7 +596,7 @@ bool ReliableTransport::SendOne(uint64_t now) {
   d.insert(d.end(), body.begin(), body.end());
   // A bulk transfer's data may wait in the network's queues; everything
   // else is the picture, input or control (datagram.h, TrafficClass).
-  socket_->Send(d, ch == kBulkChannel ? TrafficClass::kBackground : TrafficClass::kInteractive);
+  Put(d, ch == kBulkChannel ? TrafficClass::kBackground : TrafficClass::kInteractive);
   ++packets_sent_;
 
   if (in_flight_.empty()) {
@@ -588,6 +626,7 @@ bool ReliableTransport::SendOne(uint64_t now) {
   // rate measures the window, not the path.
   p.cwnd_limited = opt_.congestion_control && bytes_in_flight_ + p.size + kMaxDatagram > Cwnd();
   p.burst = burst_id_;
+  const uint64_t pause = now - std::min(now, last_paced_sent_);
   last_paced_sent_ = now;
   in_flight_[pn] = p;
   bytes_in_flight_ += p.size;
@@ -601,13 +640,24 @@ bool ReliableTransport::SendOne(uint64_t now) {
     next_send_time_ = base + static_cast<uint64_t>(static_cast<double>(p.size) / PacingRate());
   }
   if (fec_n_ >= 2) {
+    // In data saver nearly every picture is a packet or two. A parity after
+    // each burst (up to 3.9) is as large as the burst's largest packet, so it
+    // sent nearly everything twice: the pictures of a scroll or an animation
+    // share one instead. A burst after a pause (a key's echo, a page) gets its
+    // own at once: nothing follows that could share it.
+    if (pause > kFecWaitUs) fec_alone_ = true;
+    if (fec_group_.pns.empty()) fec_due_ = now + std::min(kFecWaitUs, srtt_ / 2);
     fec::Add(fec_group_, pn, body);
-    // A full group, or the end of a burst (a picture, a keystroke): what was
-    // sent must be covered now, not when the next burst comes.
-    const bool flush = now >= fec_no_flush_until_ && QueuedBytes() == 0;
-    if (fec_group_.pns.size() >= fec_n_ || flush) SendParity(now);
+    const bool burst_over = QueuedBytes() == 0;
+    const bool worth = fec_alone_ || fec_loss_ * static_cast<double>(fec_group_.pns.size()) >= kFecWorth;
+    if (fec_group_.pns.size() >= fec_n_ || (burst_over && worth && now >= fec_no_flush_until_)) SendParity(now);
+    if (burst_over) fec_alone_ = false;
   }
   return true;
+}
+
+uint64_t ReliableTransport::FecDue() const {
+  return fec_group_.pns.empty() ? UINT64_MAX : std::max(fec_due_, fec_no_flush_until_);
 }
 
 void ReliableTransport::SendParity(uint64_t now) {
@@ -631,7 +681,7 @@ void ReliableTransport::SendParity(uint64_t now) {
   std::vector<uint8_t> d{kFec};
   const auto payload = fec::Encode(pn, fec_group_);
   d.insert(d.end(), payload.begin(), payload.end());
-  socket_->Send(d);
+  Put(d);
   ++fec_parity_sent_;
   // A covered packet the peer rebuilds is acknowledged late, as if
   // reordered: it must not widen the reorder window.
@@ -649,12 +699,20 @@ void ReliableTransport::SendParity(uint64_t now) {
   p.delivered_time = delivered_time_;
   p.first_sent_time = first_sent_time_;
   p.app_limited = true;  // it rides on what the data asked for
-  p.burst = burst_id_;
+  // One that waited says nothing of how fast the path passed the burst on.
+  p.burst = now == last_paced_sent_ ? burst_id_ : 0;
   in_flight_[pn] = p;
   bytes_in_flight_ += p.size;
   if (opt_.congestion_control) {
     next_send_time_ += static_cast<uint64_t>(static_cast<double>(p.size) / PacingRate());
   }
+}
+
+uint64_t ReliableTransport::LostForReal() const {
+  // As the peer sees it: what was resent and never came after all, plus what
+  // the peer rebuilt (which was not resent, so it would not show otherwise and
+  // FEC would switch itself off).
+  return packets_lost_ - std::min(packets_lost_, packets_spurious_) + peer_fec_recovered_;
 }
 
 void ReliableTransport::UpdateFec(uint64_t now) {
@@ -663,10 +721,11 @@ void ReliableTransport::UpdateFec(uint64_t now) {
     return;
   }
   if (now - fec_check_time_ < 500'000) return;
-  // Loss as the peer sees it: what was resent for real, plus what it rebuilt
-  // (which was not resent, so it would not show otherwise and FEC would
-  // switch itself off).
-  const uint64_t lost = packets_lost_ - std::min(packets_lost_, packets_spurious_) + peer_fec_recovered_;
+  // Only what has stood since the last check. A packet that is late (jitter)
+  // counts as lost, or as rebuilt, until it turns up: with 20 ms of jitter and
+  // no loss at all a scroll still got 325 parities a minute.
+  const uint64_t lost = std::min(fec_low_, LostForReal());
+  fec_low_ = LostForReal();
   const uint64_t sent = packets_sent_ - fec_check_sent_;
   if (sent >= 50) {
     const double rate = static_cast<double>(lost - std::min(lost, fec_check_lost_)) / static_cast<double>(sent);
@@ -1027,6 +1086,7 @@ void ReliableTransport::HandleAck(std::span<const uint8_t> payload, uint64_t now
       it = lost_recent_.erase(it);
     }
   }
+  fec_low_ = std::min(fec_low_, LostForReal());
   if (!newest) return;  // nothing new (duplicate or already declared lost)
   for (int c = 0; c < kChannels; ++c) {
     if (touched[c]) ReleaseAcked(out_[c]);
@@ -1123,7 +1183,7 @@ void ReliableTransport::SendAck(uint64_t now) {
     lo = it->first;
   }
   w.varint(fec_recovered_);
-  socket_->Send(w.data());
+  Put(w.data());
   ack_pending_ = 0;
 }
 
@@ -1259,6 +1319,7 @@ void ReliableTransport::OnDatagram(std::span<const uint8_t> d) {
     // negative, wrapping to ~2^64 us.
     const uint64_t now = Now();
     if (closed_) return;
+    wire_bytes_received_ += d.size();
     if (!heard_peer_ && !opt_.client) {
       // Only the start of a connection may make its sender the peer: the
       // client's hello, or the first control bytes. Anything else (a port

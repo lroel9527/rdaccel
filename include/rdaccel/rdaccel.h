@@ -589,8 +589,9 @@ typedef struct rda_host_stats {
   uint64_t resolution_changes; /* frames of a new size started a new stream */
   uint64_t encoder_drops;      /* pictures a video encoder (full screen or area)
                                   chose not to produce (the next one catches up) */
-  /* 1.1: the transport's packet counters for the current viewer, sampled
-   * with rtt_us (0 unless the transport measures the path, as UDP does).
+  /* 1.1: the transport's packet counters for the current viewer (0 unless
+   * the transport measures the path, as UDP does). Since 3.10 these, rtt_us
+   * and the estimate are read when asked for, before with the last frame.
    * packets_lost / packets_sent is the loss rate. */
   uint64_t packets_sent;
   uint64_t packets_lost; /* detected lost and resent; on very short round trips this
@@ -612,6 +613,12 @@ typedef struct rda_host_stats {
   uint64_t audio_frames_gated;  /* not sent: the computer was silent */
   uint64_t audio_red_bytes;     /* of audio_bytes: copies of the previous frame (on loss) */
   uint64_t audio_dropped_stale; /* waited too long in the transport (no peer yet) */
+  /* 3.10: for the current viewer, everything handed to the socket and taken
+   * from it: bytes_sent plus resends, parities, acknowledgements, headers and
+   * encryption; not UDP/IP and a VPN's own headers. 0 unless the transport
+   * measures the path. */
+  uint64_t wire_bytes_sent;
+  uint64_t wire_bytes_received;
 } rda_host_stats;
 
 RDA_API void rda_host_config_default(rda_host_config* c);
@@ -757,6 +764,10 @@ typedef struct rda_viewer_stats {
   int32_t audio_target_ms;  /* what the jitter buffer aims for */
   int32_t audio_drift_ppm;  /* playing faster (> 0) or slower to follow the host's clock */
   int32_t av_offset_ms;     /* how much later the sound plays than the picture (< 0: earlier) */
+  /* 3.10: everything handed to the socket and taken from it (as in
+   * rda_host_stats, from this side). */
+  uint64_t wire_bytes_sent;
+  uint64_t wire_bytes_received;
 } rda_viewer_stats;
 
 RDA_API void rda_viewer_config_default(rda_viewer_config* c);

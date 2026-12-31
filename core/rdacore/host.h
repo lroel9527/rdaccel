@@ -168,7 +168,8 @@ struct HostStats {
   int64_t bandwidth_estimate_bps = 0;      // from the transport
   uint32_t rtt_us = 0;
   // Packets the transport sent and lost (resent) for the current viewer;
-  // zero unless the transport measures the path (UDP). Sampled with rtt_us.
+  // zero unless the transport measures the path (UDP). These, rtt_us and the
+  // estimate are the path's as stats() is called.
   uint64_t packets_sent = 0;
   uint64_t packets_lost = 0;
   uint64_t packets_spurious = 0;  // of packets_lost, acknowledged after all (late, not lost)
@@ -188,6 +189,11 @@ struct HostStats {
   uint64_t audio_frames_gated = 0;  // not sent: silence
   uint64_t audio_red_bytes = 0;     // of audio_bytes, copies of the previous frame
   uint64_t audio_dropped_stale = 0;  // waited too long in the transport
+  // For the current viewer, everything on the socket either way: bytes_sent
+  // plus resends, parities, acknowledgements, headers and encryption
+  // (TransportStats). Zero unless the transport measures the path.
+  uint64_t wire_bytes_sent = 0;
+  uint64_t wire_bytes_received = 0;
 };
 
 // The host's sound (1.13; core/audio/).

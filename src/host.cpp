@@ -310,7 +310,6 @@ struct Host::Impl {
   mutable std::mutex mu;  // guards the fields below
   uint64_t frames_dropped_congestion = 0;
   int64_t target_bitrate_bps = 0;
-  TransportStats net;
   std::string encoder_name;
   InputHandler on_input;
   ErrorHandler on_error;
@@ -492,7 +491,6 @@ struct Host::Impl {
     datagram_bps = 0;
     {
       std::lock_guard<std::mutex> m(mu);
-      net = {};
       target_bitrate_bps = 0;
     }
     resync_cursor = true;
@@ -816,7 +814,6 @@ struct Host::Impl {
       if (d.new_target_bps > 0) session->SetBitrate(d.new_target_bps);
       {
         std::lock_guard<std::mutex> l(mu);
-        net = st;
         target_bitrate_bps = rate->target_bps();
         if (d.skip_frame) ++frames_dropped_congestion;
       }
@@ -1051,19 +1048,27 @@ std::string Host::encoder_name() const {
 HostStats Host::stats() const {
   HostStats st;
   impl_->WithSession([&](session::HostSession& s) { st = s.stats(); });
+  // The path as it is now: a still screen has no frames, and what the last one
+  // found may be minutes old. (Not under `mu`: an application's transport may
+  // hold a lock of its own while it calls us.)
+  TransportStats path;
+  if (impl_->gate->GetStats(&path)) {
+    st.bandwidth_estimate_bps = path.bandwidth_bps;
+    st.rtt_us = path.rtt_us;
+    st.packets_sent = path.packets_sent;
+    st.packets_lost = path.packets_lost;
+    st.packets_spurious = path.packets_spurious;
+    st.fec_parity_sent = path.fec_parity_sent;
+    st.fec_recovered = path.fec_recovered;
+    st.wire_bytes_sent = path.wire_bytes_sent;
+    st.wire_bytes_received = path.wire_bytes_received;
+  }
   std::lock_guard<std::mutex> lock(impl_->mu);
   st.frames_dropped_congestion = impl_->frames_dropped_congestion;
   st.frames_resubmitted = impl_->frames_resubmitted;
   st.resolution_changes = impl_->resolution_changes;
   st.keyframe_requests = impl_->keyframe_requests;
   st.target_bitrate_bps = impl_->target_bitrate_bps;
-  st.bandwidth_estimate_bps = impl_->net.bandwidth_bps;
-  st.rtt_us = impl_->net.rtt_us;
-  st.packets_sent = impl_->net.packets_sent;
-  st.packets_lost = impl_->net.packets_lost;
-  st.packets_spurious = impl_->net.packets_spurious;
-  st.fec_parity_sent = impl_->net.fec_parity_sent;
-  st.fec_recovered = impl_->net.fec_recovered;
   const auto cs = impl_->cursor->stats();
   st.cursor_updates = cs.positions;
   st.cursor_images = cs.images;

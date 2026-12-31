@@ -105,14 +105,6 @@ MsgType Write(ByteWriter& w, const FrameEnd& m) {
   return MsgType::kFrameEnd;
 }
 
-MsgType Write(ByteWriter& w, const CopyRect& m) {
-  w.varint(m.frame_id);
-  PutRect(w, m.src);
-  w.svarint(m.dx);
-  w.svarint(m.dy);
-  return MsgType::kCopyRect;
-}
-
 MsgType Write(ByteWriter& w, const CursorPos& m) {
   w.svarint(m.x);
   w.svarint(m.y);
@@ -152,13 +144,6 @@ MsgType Write(ByteWriter& w, const InputEvent& m) {
 MsgType Write(ByteWriter& w, const KeyframeRequest& m) {
   w.varint(m.last_frame_id);
   return MsgType::kKeyframeRequest;
-}
-
-MsgType Write(ByteWriter& w, const Feedback& m) {
-  w.varint(m.frame_id);
-  w.varint(m.receive_time_us);
-  w.varint(m.present_time_us);
-  return MsgType::kFeedback;
 }
 
 MsgType Write(ByteWriter& w, const LosslessData& m) {
@@ -270,14 +255,6 @@ std::optional<Message> ReadFrameEnd(ByteReader& r) {
   return m;
 }
 
-std::optional<Message> ReadCopyRect(ByteReader& r) {
-  CopyRect m;
-  if (!(r.varint(m.frame_id) && GetRect(r, m.src) && r.svarint32(m.dx) && r.svarint32(m.dy))) {
-    return std::nullopt;
-  }
-  return m;
-}
-
 std::optional<Message> ReadCursorPos(ByteReader& r) {
   CursorPos m;
   if (!(r.svarint32(m.x) && r.svarint32(m.y) && GetBool(r, m.visible) && r.varint(m.shape_id) &&
@@ -332,14 +309,6 @@ std::optional<Message> ReadKeyframeRequest(ByteReader& r) {
   return m;
 }
 
-std::optional<Message> ReadFeedback(ByteReader& r) {
-  Feedback m;
-  if (!(r.varint(m.frame_id) && r.varint(m.receive_time_us) && r.varint(m.present_time_us))) {
-    return std::nullopt;
-  }
-  return m;
-}
-
 std::optional<Message> ReadLosslessData(ByteReader& r) {
   LosslessData m;
   std::span<const uint8_t> data;
@@ -363,7 +332,6 @@ std::optional<Message> DecodePayload(MsgType type, std::span<const uint8_t> payl
     case MsgType::kFrameBegin: m = ReadFrameBegin(r); break;
     case MsgType::kVideoData: m = ReadVideoData(r); break;
     case MsgType::kFrameEnd: m = ReadFrameEnd(r); break;
-    case MsgType::kCopyRect: m = ReadCopyRect(r); break;
     case MsgType::kCursorPos: m = ReadCursorPos(r); break;
     case MsgType::kCursorShape: m = ReadCursorShape(r); break;
     case MsgType::kInputEvent: {
@@ -375,7 +343,6 @@ std::optional<Message> DecodePayload(MsgType type, std::span<const uint8_t> payl
       }
       break;
     }
-    case MsgType::kFeedback: m = ReadFeedback(r); break;
     case MsgType::kLosslessData: m = ReadLosslessData(r); break;
     case MsgType::kKeyframeRequest: m = ReadKeyframeRequest(r); break;
     case MsgType::kViewerHello: m = ReadViewerHello(r); break;

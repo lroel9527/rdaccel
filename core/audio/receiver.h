@@ -42,6 +42,7 @@
 #include <span>
 #include <vector>
 
+#include "audio/audio_packet.h"
 #include "audio/resampler.h"
 
 struct OpusDecoder;
@@ -119,9 +120,7 @@ class Receiver {
   bool flushing_ = false;  // resampler tail after a spurt ended
   bool played_any_ = false;  // play_ts_ means something: earlier positions are past
   float softclip_[2] = {};   // opus_pcm_soft_clip's state
-  // Unwrapping ts (32-bit on the wire).
-  bool have_ts_ = false;
-  int64_t last_ts_ = 0;
+  TsUnwrapper unwrap_;
   // Relative delays, for the target.
   struct Delay {
     uint64_t time;

@@ -38,6 +38,17 @@ struct Sink {
   }
 };
 
+// A socket that loses the datagrams it is told to.
+struct LosingSocket final : net::DatagramSocket {
+  std::unique_ptr<net::DatagramSocket> to;
+  std::function<bool(std::span<const uint8_t>)> lose;
+  LosingSocket(std::unique_ptr<net::DatagramSocket> s, std::function<bool(std::span<const uint8_t>)> f)
+      : to(std::move(s)), lose(std::move(f)) {}
+  bool Send(std::span<const uint8_t> d) override { return lose(d) || to->Send(d); }
+  void SetReceiver(ReceiveFn fn) override { to->SetReceiver(std::move(fn)); }
+  void Close() override { to->Close(); }
+};
+
 std::vector<uint8_t> Pattern(size_t n, uint32_t seed) {
   std::vector<uint8_t> v(n);
   for (auto& b : v) {
@@ -120,15 +131,12 @@ TEST(ReliableTransport, EstimatesBandwidthWithoutFillingTheQueue) {
 
 TEST(ReliableTransport, UdpLoopback) {
   Sink at_client, at_server;
-  std::unique_ptr<net::DatagramSocket> server_sock;
   std::string err;
-  std::thread listener([&] { server_sock = net::ListenUdpSocket(47811, &err); });
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  auto server_sock = net::BindUdpSocket(47811, &err);
+  ASSERT_TRUE(server_sock) << err;
   auto client_sock = net::ConnectUdpSocket("127.0.0.1", 47811, &err);
   ASSERT_TRUE(client_sock) << err;
   net::ReliableTransport client(std::move(client_sock), {.client = true});
-  listener.join();
-  ASSERT_TRUE(server_sock) << err;
   net::ReliableTransport server(std::move(server_sock));
   client.SetReceiver(at_client.Fn());
   server.SetReceiver(at_server.Fn());
@@ -976,6 +984,122 @@ TEST(ReliableTransport, ForwardErrorCorrectionCutsTheWaitForLostPackets) {
   EXPECT_GT(on.st.fec_parity_sent, 0u);
   EXPECT_GT(on.st.fec_recovered, 0u);
   EXPECT_LT(on.p95, off.p95);
+}
+
+TEST(ReliableTransport, PicturesThatFollowOneAnotherShareAParity) {
+  // In data saver nearly every picture is a single packet. Up to 3.9 each was
+  // followed by a parity of its own, so a scroll went out twice on a path that
+  // loses a packet now and then.
+  const net::LinkConditions c{.bandwidth_bps = 20'000'000, .delay_ms = 100};
+  Sink at_viewer;
+  std::atomic<bool> lose_next{false};
+  auto [a, b] = net::MakeSimulatedLink(c, c);
+  net::ReliableTransport host(std::make_unique<LosingSocket>(
+      std::move(a), [&](std::span<const uint8_t> d) { return d[0] == 1 /* data */ && lose_next.exchange(false); }));
+  net::ReliableTransport viewer(std::move(b), {.client = true});
+  viewer.SetReceiver(at_viewer.Fn());
+  // A page first: what may go into parities is a share of the path's rate.
+  const auto page = Pattern(400'000, 1), picture = Pattern(300, 2);
+  host.Send(Channel::kVideo, page);
+  ASSERT_TRUE(at_viewer.WaitFor(3, page.size()));
+  // How many packets and parities go out for so many pictures, so far apart.
+  auto show = [&](int pictures, int ms) {
+    TransportStats before, after;
+    host.GetStats(&before);
+    for (int i = 0; i < pictures; ++i) {
+      host.Send(Channel::kVideo, picture);
+      std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    }
+    host.GetStats(&after);
+    return std::pair(after.packets_sent - before.packets_sent, after.fec_parity_sent - before.fec_parity_sent);
+  };
+  lose_next = true;
+  bool on = false;
+  for (int i = 0; i < 300 && !on; ++i) on = show(1, 16).second > 0;
+  ASSERT_TRUE(on) << "a lost packet did not turn the parities on";
+  const auto [scrolled, shared] = show(60, 16);
+  std::printf("a scroll: %llu packets, %llu parities\n", static_cast<unsigned long long>(scrolled),
+              static_cast<unsigned long long>(shared));
+  EXPECT_GT(shared, 0u);
+  EXPECT_LT(3 * shared, scrolled);
+  // What comes alone (a key's echo) still has one, and at once.
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  host.Send(Channel::kVideo, picture);
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  const auto [keys, own] = show(5, 150);
+  EXPECT_EQ(own, keys);
+}
+
+TEST(ReliableTransport, LatePacketsDoNotTurnTheParitiesOn) {
+  // A packet that is only late counts as lost until it turns up. Looked at in
+  // between, a jittery path that loses nothing seemed to lose packets, and up
+  // to 3.9 parities went out for part of the time.
+  const net::LinkConditions c{.bandwidth_bps = 20'000'000, .delay_ms = 30};
+  Sink at_viewer;
+  auto [a, b] = net::MakeSimulatedLink(c, c);
+  // One data packet in 80 comes 400 ms late, or never. (Every send is under
+  // the transport's lock.)
+  std::atomic<bool> for_good{false};
+  std::deque<std::pair<uint64_t, std::vector<uint8_t>>> late;
+  int n = 0;
+  auto socket = std::make_unique<LosingSocket>(std::move(a), nullptr);
+  socket->lose = [&, to = socket->to.get()](std::span<const uint8_t> d) {
+    const uint64_t now = capture::MonotonicMicros();
+    for (; !late.empty() && late.front().first <= now; late.pop_front()) to->Send(late.front().second);
+    if (d[0] != 1 /* data */ || ++n % 80 != 0) return false;
+    if (!for_good) late.emplace_back(now + 400'000, std::vector<uint8_t>(d.begin(), d.end()));
+    return true;
+  };
+  net::ReliableTransport host(std::move(socket));
+  net::ReliableTransport viewer(std::move(b), {.client = true});
+  viewer.SetReceiver(at_viewer.Fn());
+  const auto picture = Pattern(1'500, 1);  // two packets
+  TransportStats st;
+  auto show = [&](int pictures) {
+    for (int i = 0; i < pictures; ++i) {
+      host.Send(Channel::kVideo, picture);
+      std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    }
+    host.GetStats(&st);
+  };
+  show(280);
+  EXPECT_GE(st.packets_spurious, 3u) << "no packet was taken for lost that was only late";
+  EXPECT_EQ(st.fec_parity_sent, 0u);
+  // What is really lost turns them on, half a second later.
+  for_good = true;
+  for (int i = 0; i < 30 && st.fec_parity_sent == 0; ++i) show(10);
+  EXPECT_GT(st.fec_parity_sent, 0u);
+}
+
+TEST(ReliableTransport, AViewerThatClosesDoesNotWaitForTheAcknowledgement) {
+  // It is closed on its application's main thread: up to 3.9 that stood still
+  // for a round trip (here 200 ms), or for 300 ms where the goodbye was lost.
+  const net::LinkConditions c{.delay_ms = 100};
+  Sink at_host, at_viewer;
+  std::atomic<bool> lose_next{false};
+  auto [a, b] = net::MakeSimulatedLink(c, c);
+  net::ReliableTransport host(std::move(a));
+  auto viewer = std::make_unique<net::ReliableTransport>(
+      std::make_unique<LosingSocket>(
+          std::move(b), [&](std::span<const uint8_t> d) { return d[0] == 1 /* data */ && lose_next.exchange(false); }),
+      net::ReliableOptions{.client = true});
+  host.SetReceiver(at_host.Fn());
+  viewer->SetReceiver(at_viewer.Fn());
+  const auto hello = Pattern(100, 1), goodbye = Pattern(20, 2);
+  viewer->Send(Channel::kControl, hello);
+  host.Send(Channel::kControl, hello);
+  ASSERT_TRUE(at_host.WaitFor(0, hello.size()));
+  ASSERT_TRUE(at_viewer.WaitFor(0, hello.size()));
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));  // all of it acknowledged
+  lose_next = true;
+  const uint64_t t0 = capture::MonotonicMicros();
+  viewer->Send(Channel::kControl, goodbye);
+  viewer.reset();
+  const uint64_t took = capture::MonotonicMicros() - t0;
+  EXPECT_LT(took, 100'000u);
+  EXPECT_FALSE(lose_next);
+  // The first copy was lost; the second arrives.
+  EXPECT_TRUE(at_host.WaitFor(0, hello.size() + goodbye.size(), 2));
 }
 
 TEST(ReliableTransport, BulkGoesAfterTheVideoAndIsNotAQueueForTheHost) {

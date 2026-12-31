@@ -61,6 +61,11 @@ struct TransportStats {
   uint64_t datagrams_sent = 0;
   uint64_t datagram_bytes_sent = 0;
   uint64_t datagrams_dropped = 0;
+  // Everything handed to the socket and taken from it: whole datagrams, with
+  // resends, parities, acknowledgements and sound. Only what the network
+  // itself adds is missing (UDP/IP: 28 or 48 bytes a datagram, and a VPN's).
+  uint64_t wire_bytes_sent = 0;
+  uint64_t wire_bytes_received = 0;
   // The bandwidth estimate has left its start-up phase (it measured the path
   // under load); before that it may be far off either way.
   bool bandwidth_settled = false;

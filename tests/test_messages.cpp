@@ -40,7 +40,6 @@ std::vector<Message> SampleMessages() {
       FrameBegin{42, 123456789},
       video,
       FrameEnd{42},
-      CopyRect{43, {0, 64, 1920, 1000}, 0, -64},
       CursorPos{-5, 1080, false, 9, 123456},
       cursor,
       InputEvent{InputKind::kScroll, 100, 200, 0, -3, 0, 0x100000},
@@ -50,7 +49,6 @@ std::vector<Message> SampleMessages() {
       InputEvent{InputKind::kSmartMagnify, 100, 200, 0, 0, 0, 0},
       InputEvent{InputKind::kRotate, 100, 200, 0, -1500, rdacore::kGestureEnded, 0},
       InputEvent{InputKind::kMouseDown, 100, 200, 2, 0, rdacore::kButtonLeft, 0},  // a double click
-      Feedback{42, 1000, 2000},
       LosslessData{8, true, {1, 2, 3}},
       LosslessData{9, false, {1, 2, 3}, {4, 5}},  // with a context block (1.6)
       KeyframeRequest{77},

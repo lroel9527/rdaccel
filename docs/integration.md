@@ -226,7 +226,7 @@ rda_audio_player_destroy(player);                  /* 在 viewer 之前 */
 
 - 能失败的 C 函数都返回 `rda_status`：`RDA_OK` 是 0，错误是负数。常见的有 `RDA_ERR_INVALID_ARG`（参数或配置不对）、`RDA_ERR_UNSUPPORTED`（这台机器没有视频编解码器）、`RDA_ERR_PERMISSION`（macOS 没给屏幕录制权限）、`RDA_ERR_CODEC`、`RDA_ERR_TRANSPORT`、`RDA_ERR_CLOSED`、`RDA_ERR_IO`。`rda_status_str()` 给出名字，`rda_last_error()` 给出本线程上一次失败的详细原因。C++ 包装层把详细原因写进 `std::string* error`。
 - 库自己从不往终端打印。要看日志就用 `rda_set_log(fn, user, RDA_LOG_INFO)` 或 `rdaccel::SetLogHandler(...)` 装一个接收函数。
-- `Host::stats()` 和 `Viewer::stats()` 随时可以调用，返回的都是累计值，每秒取一次求差就是速率（`examples/serve.cpp` 就是这么做的）。
+- `Host::stats()` 和 `Viewer::stats()` 随时可以调用，返回的都是累计值，每秒取一次求差就是速率（`examples/serve.cpp` 就是这么做的）。`bytes_sent` / `bytes_received` 只算内容；要看真正花掉的流量，用 `wire_bytes_sent` / `wire_bytes_received`（3.10）：套接字上来回的全部字节，含重传、校验包、确认和加密，每个包另加 UDP/IP 头。往返、丢包和带宽估计是调用那一刻的，画面静止时也在更新。
 - 错误回调（C：`on_error`）只报三类事：`RDA_ERR_UNSUPPORTED` 表示光标通道不可用，画面照常传；`RDA_ERR_CODEC` 表示现在建不出编码器，画面停着，Host 自己接着试；其他状态都表示 Host 已经停止、不会再出画面，应用应该销毁它（不在回调里）：
   `RDA_ERR_PERMISSION` / `RDA_ERR_CLOSED` 是采集中途停止（macOS 收回屏幕录制权限、显示器拔掉）。
 - 编码器创建失败：错误处理回调收到一次原因，Host 每秒再试一次，直到建出来（3.9 及以前到这里就停了，之后的帧都被拒绝）。这期间来的帧只留最新一张，`SubmitFrame` 返回 false；建出来以后就从留着的这张接着发，不用再送一帧。
