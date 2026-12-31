@@ -97,17 +97,20 @@ class UdpSocket final : public DatagramSocket {
       pollfd p{fd_, POLLIN, 0};
       const int rc = ::poll(&p, 1, 50);  // wake up regularly to notice Close()
       if (rc <= 0) continue;
+      // Never waiting in the receive itself: what woke poll() may be gone by
+      // now. An error the last datagram came back with (the peer has closed
+      // its port) goes to whoever asks first, and that may be a send().
       if (!connected_) {
         sockaddr_storage peer{};
         socklen_t len = sizeof(peer);
         const ssize_t n =
-            ::recvfrom(fd_, buf.data(), buf.size(), 0, reinterpret_cast<sockaddr*>(&peer), &len);
+            ::recvfrom(fd_, buf.data(), buf.size(), MSG_DONTWAIT, reinterpret_cast<sockaddr*>(&peer), &len);
         if (n <= 0 || ::connect(fd_, reinterpret_cast<sockaddr*>(&peer), len) < 0) continue;
         connected_ = true;
         receiver_({buf.data(), static_cast<size_t>(n)});
         continue;
       }
-      const ssize_t n = ::recv(fd_, buf.data(), buf.size(), 0);
+      const ssize_t n = ::recv(fd_, buf.data(), buf.size(), MSG_DONTWAIT);
       if (n > 0) receiver_({buf.data(), static_cast<size_t>(n)});
     }
   }

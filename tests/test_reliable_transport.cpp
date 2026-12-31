@@ -1458,3 +1458,51 @@ TEST(ReliableTransport, NoDatagramsLeavesTheStreamsAsTheyWere) {
   EXPECT_EQ(st.datagram_bytes_sent, 0u);
   EXPECT_EQ(st.datagrams_dropped, 0u);
 }
+
+TEST(UdpSocket, ClosesAlthoughNobodyIsAtTheOtherEnd) {
+  // Every datagram to a port nobody has open comes back as an error, which
+  // wakes the receiving thread; the next send may take that error away before
+  // the thread asks for it. Up to 3.8 the thread then waited in recv() for a
+  // datagram that never came, and Close() waited for the thread: a server
+  // whose viewer had just quit could hang for good when it ended the session
+  // (one close in 25 with the two sends a few microseconds apart, as here).
+  constexpr int kThreads = 10, kRounds = 30;
+  std::string err;
+  uint16_t port = 0;
+  {  // a port nobody has
+    const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof(a);
+    ASSERT_EQ(::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)), 0);
+    ASSERT_EQ(::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len), 0);
+    port = ntohs(a.sin_port);
+    ::close(fd);
+  }
+  auto closed = std::make_shared<std::atomic<int>>(0);
+  for (int k = 0; k < kThreads; ++k) {
+    // (Detached: one that hangs must not take the test program with it.)
+    std::thread([closed, port, k] {
+      const std::vector<uint8_t> d(32, 7);
+      uint32_t seed = static_cast<uint32_t>(k) + 1;
+      for (int round = 0; round < kRounds; ++round) {
+        std::string error;
+        auto s = net::ConnectUdpSocket("127.0.0.1", port, &error);
+        if (!s) return;
+        s->SetReceiver([](std::span<const uint8_t>) {});
+        std::this_thread::sleep_for(std::chrono::microseconds(200));  // it waits in poll()
+        s->Send(d);
+        seed = seed * 1103515245u + 12345u;
+        const auto next = std::chrono::steady_clock::now() + std::chrono::microseconds((seed >> 16) % 60);
+        while (std::chrono::steady_clock::now() < next) {
+        }
+        s->Send(d);
+        s->Close();
+        ++*closed;
+      }
+    }).detach();
+  }
+  for (int i = 0; i < 1000 && *closed < kThreads * kRounds; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  EXPECT_EQ(*closed, kThreads * kRounds);
+}
