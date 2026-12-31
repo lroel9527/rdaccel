@@ -132,3 +132,50 @@ TEST(PlatformDisplays, ListsThePrimaryDisplayFirst) {
     }
   }
 }
+
+// A viewer newer than its host: the host says in its Welcome what it takes,
+// and what it lacks is not sent (a host before 0.4 broke off at a kind of
+// input it did not know).
+TEST(Viewer, SendsAnOlderHostOnlyWhatItTakes) {
+  auto [host_end, viewer_end] = CreateLocalPipe();
+  std::mutex mu;
+  std::vector<proto::InputEvent> got;
+  proto::StreamParser parser;
+  host_end->SetReceiver([&](Channel ch, std::span<const uint8_t> bytes) {
+    if (ch != Channel::kInput) return;
+    std::lock_guard<std::mutex> lock(mu);
+    parser.Append(bytes);
+    while (auto m = parser.Next()) {
+      if (auto* in = std::get_if<proto::InputEvent>(&*m)) got.push_back(*in);
+    }
+  });
+  std::string err;
+  auto viewer = Viewer::Create(std::move(viewer_end), {}, &err);
+  ASSERT_TRUE(viewer) << err;
+  proto::Welcome w;
+  w.caps = proto::kCapsAll & ~proto::kCapMagnify;  // what a 3.7 host sends
+  host_end->Send(Channel::kControl, proto::Encode(w));
+  for (int i = 0; i < 1000 && viewer->state() != ConnectionState::kConnected; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_EQ(viewer->state(), ConnectionState::kConnected);
+  InputEvent pinch{InputKind::kMagnify, 1, 2, 0, 1000, kGestureChanged, 0};
+  EXPECT_FALSE(viewer->SendInput(pinch, &err));
+  EXPECT_NE(err.find("older version"), std::string::npos) << err;
+  const InputEvent scroll{InputKind::kScroll, 1, 2, 0, 3, 0, 0};
+  EXPECT_TRUE(viewer->SendInput(scroll, &err)) << err;
+  for (int i = 0; i < 1000; ++i) {
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      if (!got.empty()) break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    ASSERT_EQ(got.size(), 1u);
+    EXPECT_EQ(got[0], scroll);
+  }
+  viewer.reset();
+  host_end.reset();
+}

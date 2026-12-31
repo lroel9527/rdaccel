@@ -3,6 +3,15 @@
 版本号遵循语义化版本。从 1.0 起，同一主版本内 C ABI 只加不改（新函数、结构体末尾加字段），
 `find_package(rdaccel 1.0)` 接受任何 1.x。1.0 之前次版本号（0.x）变化时 C ABI 可能有不兼容改动。
 
+## 3.8.0
+
+次版本：没人看画面时可以暂停，触控板的捏合可以传过去。C ABI 只加不改，新旧版本互通；画面的编码不变。
+
+- **暂停画面**（`rda_host_set_picture_paused`，C++ `Host::SetPicturePaused`）：接收端的画面谁也看不见时（窗口最小化、在别的桌面），应用让 Host 停下：不编码、不发，也不补欠着的块，接收端要的关键帧也等着。采集照旧，最新的一帧留在 Host；恢复后 25 毫秒内把它和接收端手里的画面比一遍，只发变了的部分，画面没变就什么都不发。输入、消息、声音和光标照旧。什么时候算看不见由应用决定，库里没有新的线上消息。
+- **捏合**（`RDA_INPUT_MAGNIFY`，C++ `InputKind::kMagnify`）：新的输入事件，`delta_y` 是这一次缩放变了多少（1/`RDA_MAGNIFY_ONE`），`code` 是手势的阶段（`RDA_GESTURE_*`）。Host 在握手里声明能收（`kCapMagnify`）；发给更早的 Host 时 `rda_viewer_send_input` 返回 `RDA_ERR_UNSUPPORTED`，什么也不发。`Injector` 用 CoreGraphics 的手势事件注入（未公开的类型和字段），应用收到的就是 `magnifyWithEvent:`；Viewer 在捏合中途断开时，`Injector` 销毁前补一个取消。
+
+测试：`PublicApi.NothingIsSentWhileNobodySeesThePicture`、`APauseInWhichNothingChangesCostsNothing`、`PinchesReachTheHost`，`Viewer.SendsAnOlderHostOnlyWhatItTakes`，`InjectMac.*`（把造出来的事件交给 AppKit 读，不往系统里发）。
+
 ## 3.7.0
 
 次版本：新页面开得快，清晰画面里不再留模糊小块，没有信息量的变化少发。C ABI 和线上格式不变，任何 3.x 的 viewer 都能用；普通模式的编码决定不变（15 段片段逐字节相同），带宽部分两种模式都受益。

@@ -313,13 +313,14 @@ std::optional<Message> ReadInputEvent(ByteReader& r, bool& unknown_kind) {
     return std::nullopt;
   }
   if (kind < static_cast<uint8_t>(InputKind::kMouseMove) ||
-      kind > static_cast<uint8_t>(InputKind::kText)) {
+      kind > static_cast<uint8_t>(InputKind::kMagnify)) {
     // A kind from a later version: the caller skips the message.
     unknown_kind = true;
     return std::nullopt;
   }
   m.kind = static_cast<InputKind>(kind);
   if (m.kind == InputKind::kText && !IsUnicodeScalar(m.code)) return std::nullopt;
+  if (m.kind == InputKind::kMagnify && !rdacore::IsGesturePhase(m.code)) return std::nullopt;
   return m;
 }
 

@@ -45,6 +45,7 @@ std::vector<Message> SampleMessages() {
       cursor,
       InputEvent{InputKind::kScroll, 100, 200, 0, -3, 0, 0x100000},
       InputEvent{InputKind::kText, 0, 0, 0, 0, 0x1F600, 0},
+      InputEvent{InputKind::kMagnify, 100, 200, 0, -1250, rdacore::kGestureChanged, 8},
       Feedback{42, 1000, 2000},
       LosslessData{8, true, {1, 2, 3}},
       LosslessData{9, false, {1, 2, 3}, {4, 5}},  // with a context block (1.6)
@@ -115,6 +116,15 @@ TEST(Messages, TextMustBeAUnicodeScalar) {
   for (uint32_t bad : {0u, 0xD800u, 0xDFFFu, 0x110000u}) {
     StreamParser p;
     p.Append(Encode(InputEvent{InputKind::kText, 0, 0, 0, 0, bad, 0}));
+    EXPECT_FALSE(p.Next().has_value()) << bad;
+    EXPECT_FALSE(p.error().empty()) << bad;
+  }
+}
+
+TEST(Messages, APinchSaysWhereInItItIs) {
+  for (uint32_t bad : {0u, 5u, 0x1F600u}) {
+    StreamParser p;
+    p.Append(Encode(InputEvent{InputKind::kMagnify, 1, 2, 0, 100, bad, 0}));
     EXPECT_FALSE(p.Next().has_value()) << bad;
     EXPECT_FALSE(p.error().empty()) << bad;
   }

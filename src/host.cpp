@@ -173,7 +173,8 @@ struct Host::Impl {
   std::condition_variable idle_cv;
   bool idle_stop = false;
   std::atomic<uint64_t> last_frame_us{0};
-  // A copy of the newest frame skipped for congestion (under submit_mu).
+  // A copy of the newest frame skipped, for congestion or while the picture
+  // is paused (under submit_mu).
   std::vector<uint8_t> skipped_px;
   // A frame was skipped since the last one that reached the session: its
   // changes are not in the next frame's dirty rects (those are relative to
@@ -186,7 +187,7 @@ struct Host::Impl {
     std::unique_lock<std::mutex> lock(idle_mu);
     while (!idle_cv.wait_for(lock, std::chrono::milliseconds(25), [&] { return idle_stop; })) {
       AudioPathTick(capture::MonotonicMicros());
-      if (failed) continue;
+      if (failed || picture_paused) continue;
       const uint64_t now = capture::MonotonicMicros();
       if (now - last_frame_us.load() < kIdleResubmitUs) continue;
       // Under submit_mu throughout, so no newer frame (or new session) can
@@ -218,6 +219,9 @@ struct Host::Impl {
       OnFrameLocked(f, nullptr);
     }
   }
+
+  // Nobody sees the picture (Host::SetPicturePaused): frames are only kept.
+  std::atomic<bool> picture_paused{false};
 
   std::mutex submit_mu;  // serializes frames (screen capture vs SubmitFrame)
   std::atomic<bool> failed{false};  // encoder creation failed; drop further frames
@@ -259,7 +263,9 @@ struct Host::Impl {
   void NoteInput(const proto::InputEvent& in) {
     if (in.kind == InputKind::kMouseDown) ++buttons_down;
     if (in.kind == InputKind::kMouseUp && buttons_down > 0) --buttons_down;
-    if (in.kind == InputKind::kMouseUp || in.kind == InputKind::kScroll) hands_on_us = capture::MonotonicMicros();
+    if (in.kind == InputKind::kMouseUp || in.kind == InputKind::kScroll || in.kind == InputKind::kMagnify) {
+      hands_on_us = capture::MonotonicMicros();
+    }
   }
   int64_t StartBitrate() const { return config.bitrate_bps; }
 
@@ -729,7 +735,8 @@ struct Host::Impl {
     // A listening transport without a peer yet: keep the newest frame
     // (re-submitted once the viewer is there) instead of queueing pictures
     // nobody receives.
-    if (!gate->PeerKnown()) {
+    // The same while nobody sees the picture.
+    if (!gate->PeerKnown() || picture_paused) {
       KeepSkipped(f);
       return true;
     }
@@ -954,6 +961,13 @@ bool Host::SubmitFrame(const ImageView& bgra, uint64_t capture_time_us, std::spa
   f.dirty.assign(dirty.begin(), dirty.end());
   f.capture_time_us = capture_time_us;
   return impl_->OnFrame(f, error);
+}
+
+void Host::SetPicturePaused(bool paused) {
+  if (impl_->picture_paused.exchange(paused) == paused || paused) return;
+  // The idle thread sends the frame kept meanwhile within 25 ms, however
+  // lately it came (a newer one from the capture goes itself).
+  impl_->last_frame_us = 0;
 }
 
 void Host::SetTextMode(bool on) { impl_->text_mode = on; }

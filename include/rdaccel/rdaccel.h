@@ -43,7 +43,7 @@ extern "C" {
 /* ---- version ------------------------------------------------------------ */
 
 #define RDA_VERSION_MAJOR 3
-#define RDA_VERSION_MINOR 7
+#define RDA_VERSION_MINOR 8
 #define RDA_VERSION_PATCH 0
 /* "rc1" and so on for a pre-release, "" for a release. rda_version() does
  * not include it; rda_version_string() does ("1.0.0-rc1"). */
@@ -174,8 +174,20 @@ typedef enum rda_input_kind {
    * nothing (Enter, Backspace, arrows, shortcuts with Ctrl/Command): a
    * printable key sent as a key event goes through the host's own input
    * method (Pinyin, Kana, ...) when one is active. */
-  RDA_INPUT_TEXT = 7
+  RDA_INPUT_TEXT = 7,
+  /* 3.8. A pinch on the viewer's trackpad: delta_y is how much the scale
+   * grows with this event, in 1/RDA_MAGNIFY_ONE (negative: shrinks), code one
+   * of RDA_GESTURE_*, x and y where the pointer is. A pinch is one BEGAN, any
+   * number of CHANGED, then ENDED or CANCELLED. rda_viewer_send_input()
+   * returns RDA_ERR_UNSUPPORTED when the host is older than 3.8. */
+  RDA_INPUT_MAGNIFY = 8
 } rda_input_kind;
+
+#define RDA_GESTURE_BEGAN 1
+#define RDA_GESTURE_CHANGED 2
+#define RDA_GESTURE_ENDED 3
+#define RDA_GESTURE_CANCELLED 4
+#define RDA_MAGNIFY_ONE 100000 /* the scale grows by its own size: twice as large */
 
 /* A viewer-side input event, delivered to the host. The library carries it;
  * injecting it into the host OS is the application's job. */
@@ -183,10 +195,12 @@ typedef struct rda_input_event {
   uint32_t struct_size;
   rda_input_kind kind;
   int32_t x, y;             /* host pixels (mouse events) */
-  int32_t delta_x, delta_y; /* scroll, in wheel lines: y > 0 up, x > 0 right */
+  int32_t delta_x, delta_y; /* scroll, in wheel lines: y > 0 up, x > 0 right;
+                               delta_y also the change of a pinch */
   uint32_t code;            /* RDA_BUTTON_* for mouse events; for keys a USB
                                HID usage (keyboard page 0x07), see below;
-                               for RDA_INPUT_TEXT a Unicode scalar value */
+                               for RDA_INPUT_TEXT a Unicode scalar value,
+                               for RDA_INPUT_MAGNIFY a RDA_GESTURE_* */
   uint32_t modifiers;       /* RDA_MOD_* bits held during the event */
 } rda_input_event;
 
@@ -610,6 +624,12 @@ RDA_API void rda_host_request_keyframe(rda_host* h);
  * whole picture with exact colours. Thread-safe. */
 RDA_API void rda_host_set_text_mode(rda_host* h, int on);
 RDA_API int rda_host_get_text_mode(const rda_host* h);
+/* 3.8. 1: nobody sees the viewer's picture now (its window is hidden): no
+ * picture is encoded or sent. Frames go on coming in (screen capture, or
+ * rda_host_submit_frame); the newest is kept, and with 0 the viewer gets
+ * what changed meanwhile, at once. Input, messages, sound and the cursor go
+ * on. Thread-safe. */
+RDA_API void rda_host_set_picture_paused(rda_host* h, int paused);
 
 RDA_API rda_state rda_host_get_state(const rda_host* h);
 /* Sends an application message to the viewer. Thread-safe. RDA_ERR_BUSY

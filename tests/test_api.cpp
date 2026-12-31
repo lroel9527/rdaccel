@@ -75,7 +75,7 @@ struct Received {
 }  // namespace
 
 TEST(PublicApi, VersionAndPlatform) {
-  EXPECT_STREQ(rdaccel::Version(), "3.7.0");
+  EXPECT_STREQ(rdaccel::Version(), "3.8.0");
   EXPECT_NE(std::string(rdaccel::PlatformName()), "");
   const auto a = rdaccel::NowMicros();
   EXPECT_GE(rdaccel::NowMicros(), a);
@@ -560,6 +560,137 @@ TEST(PublicApi, ConnectionAndMessages) {
   ASSERT_TRUE(wait([&] { return host.state() == rdaccel::ConnectionState::kDisconnected; }));
   EXPECT_FALSE(host.SubmitFrame({px.data(), kW, kH, kW * 4}, rdaccel::NowMicros(), {}, &err));
   EXPECT_NE(err.find("disconnected"), std::string::npos) << err;
+}
+
+namespace {
+
+// Keeps the newest picture a Viewer shows.
+struct Newest {
+  std::mutex mu;
+  std::condition_variable cv;
+  int frames = 0;
+  std::vector<uint8_t> px;
+
+  rdaccel::ViewerHandlers Handlers() {
+    rdaccel::ViewerHandlers h;
+    h.on_frame = [this](const rdaccel::ImageView& img, std::span<const rdaccel::Rect>, const rdaccel::FrameInfo&) {
+      std::lock_guard<std::mutex> lock(mu);
+      px.resize(static_cast<size_t>(img.width) * img.height * 4);
+      for (int32_t y = 0; y < img.height; ++y) {
+        std::copy_n(img.data + static_cast<size_t>(y) * img.stride, static_cast<size_t>(img.width) * 4,
+                    px.data() + static_cast<size_t>(y) * img.width * 4);
+      }
+      ++frames;
+      cv.notify_all();
+    };
+    return h;
+  }
+  // How close the picture is to test pattern `i`, once it is within `db` or
+  // `ms` have passed.
+  double LooksLike(uint64_t i, double db, int ms) {
+    std::vector<uint8_t> ref;
+    rdaccel::RenderTestPattern(i, kW, kH, ref);
+    std::unique_lock<std::mutex> lock(mu);
+    double now = 0;
+    cv.wait_for(lock, std::chrono::milliseconds(ms), [&] {
+      now = px.empty() ? 0 : Psnr({px.data(), kW, kH, kW * 4}, ref);
+      return now >= db;
+    });
+    return now;
+  }
+};
+
+}  // namespace
+
+TEST(PublicApi, NothingIsSentWhileNobodySeesThePicture) {
+  for (bool text_mode : {false, true}) {
+    SCOPED_TRACE(text_mode ? "text mode" : "normal mode");
+    auto [host_end, viewer_end] = rdaccel::CreateLocalPipe();
+    Newest got;
+    auto viewer = rdaccel::Viewer::Create(std::move(viewer_end), got.Handlers());
+    ASSERT_TRUE(viewer);
+    rdaccel::HostConfig cfg;
+    cfg.text_mode = text_mode;
+    rdaccel::Host host(std::move(host_end), cfg);
+    std::vector<uint8_t> px;
+    auto submit = [&](uint64_t i) {
+      const auto dirty = rdaccel::RenderTestPattern(i, kW, kH, px);
+      ASSERT_TRUE(host.SubmitFrame({px.data(), kW, kH, kW * 4}, rdaccel::NowMicros(), dirty));
+    };
+    submit(0);
+    EXPECT_GE(got.LooksLike(0, 25, 5000), 25);
+
+    host.SetPicturePaused(true);
+    const auto before = host.stats();
+    for (uint64_t i = 1; i <= 40; ++i) submit(i);
+    // Nor a refresh somebody asks for, nor what the first picture still owed.
+    host.RequestKeyframe();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    EXPECT_EQ(host.stats().bytes_sent, before.bytes_sent);
+    EXPECT_EQ(host.stats().frames_encoded, before.frames_encoded);
+
+    // Seen again: what the screen shows now, without a new frame.
+    host.SetPicturePaused(false);
+    EXPECT_GE(got.LooksLike(40, 25, 5000), 25);
+    EXPECT_GT(host.stats().frames_encoded, before.frames_encoded);
+    // And the frames go on as before.
+    submit(41);
+    EXPECT_GE(got.LooksLike(41, 25, 5000), 25);
+  }
+}
+
+TEST(PublicApi, APauseInWhichNothingChangesCostsNothing) {
+  auto [host_end, viewer_end] = rdaccel::CreateLocalPipe();
+  Newest got;
+  auto viewer = rdaccel::Viewer::Create(std::move(viewer_end), got.Handlers());
+  ASSERT_TRUE(viewer);
+  rdaccel::Host host(std::move(host_end));
+  std::vector<uint8_t> px;
+  rdaccel::RenderTestPattern(0, kW, kH, px);
+  for (int i = 0; i < 120; ++i) {  // until the still picture is as good as it gets
+    ASSERT_TRUE(host.SubmitFrame({px.data(), kW, kH, kW * 4}, rdaccel::NowMicros()));
+  }
+  const auto before = host.stats();
+  host.SetPicturePaused(true);
+  ASSERT_TRUE(host.SubmitFrame({px.data(), kW, kH, kW * 4}, rdaccel::NowMicros()));
+  host.SetPicturePaused(false);
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  EXPECT_EQ(host.stats().bytes_sent, before.bytes_sent);
+}
+
+TEST(PublicApi, PinchesReachTheHost) {
+  auto [host_t, viewer_t] = rdaccel::CreateLocalPipe();
+  rdaccel::Host host(std::move(host_t));
+  std::mutex mu;
+  std::vector<rdaccel::InputEvent> got;
+  host.SetInputHandler([&](const rdaccel::InputEvent& ev) {
+    std::lock_guard<std::mutex> lock(mu);
+    got.push_back(ev);
+  });
+  auto viewer = rdaccel::Viewer::Create(std::move(viewer_t), {});
+  ASSERT_TRUE(viewer);
+  auto wait = [](const std::function<bool()>& f) {
+    for (int i = 0; i < 2000 && !f(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    return f();
+  };
+  ASSERT_TRUE(wait([&] { return viewer->state() == rdaccel::ConnectionState::kConnected; }));
+  using rdaccel::InputEvent;
+  using rdaccel::InputKind;
+  const std::vector<InputEvent> pinch = {
+      {InputKind::kMagnify, 300, 200, 0, 0, rdaccel::kGestureBegan, 0},
+      {InputKind::kMagnify, 300, 200, 0, 1250, rdaccel::kGestureChanged, rdaccel::kModMeta},
+      {InputKind::kMagnify, 300, 200, 0, -40, rdaccel::kGestureChanged, 0},
+      {InputKind::kMagnify, 300, 200, 0, 0, rdaccel::kGestureEnded, 0},
+  };
+  std::string err;
+  for (const auto& ev : pinch) ASSERT_TRUE(viewer->SendInput(ev, &err)) << err;
+  EXPECT_FALSE(viewer->SendInput({InputKind::kMagnify, 300, 200, 0, 0, 0, 0}, &err));  // no phase
+  ASSERT_TRUE(wait([&] {
+    std::lock_guard<std::mutex> lock(mu);
+    return got.size() == pinch.size();
+  }));
+  std::lock_guard<std::mutex> lock(mu);
+  EXPECT_EQ(got, pinch);
 }
 
 TEST(PublicApi, TextInputReachesTheHost) {

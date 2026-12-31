@@ -158,6 +158,7 @@ enum class InputKind : uint8_t {
   kKeyDown = RDA_INPUT_KEY_DOWN,
   kKeyUp = RDA_INPUT_KEY_UP,
   kText = RDA_INPUT_TEXT,  // code = a Unicode scalar value
+  kMagnify = RDA_INPUT_MAGNIFY,  // code = RDA_GESTURE_*, delta_y in 1/RDA_MAGNIFY_ONE
 };
 
 struct InputEvent {
@@ -182,6 +183,10 @@ inline constexpr uint32_t kModCtrl = RDA_MOD_CTRL;
 inline constexpr uint32_t kModAlt = RDA_MOD_ALT;
 inline constexpr uint32_t kModMeta = RDA_MOD_META;
 inline constexpr uint32_t kModCaps = RDA_MOD_CAPS;
+inline constexpr uint32_t kGestureBegan = RDA_GESTURE_BEGAN;
+inline constexpr uint32_t kGestureChanged = RDA_GESTURE_CHANGED;
+inline constexpr uint32_t kGestureEnded = RDA_GESTURE_ENDED;
+inline constexpr uint32_t kGestureCancelled = RDA_GESTURE_CANCELLED;
 
 // Key events carry USB HID usages (keyboard page 0x07). From native codes:
 // 0 = unknown key. To native codes: kNoKeyCode = the OS has no such key.
@@ -852,6 +857,10 @@ class Host {
     if (h_) rda_host_set_text_mode(h_, on ? 1 : 0);
   }
   bool text_mode() const { return h_ && rda_host_get_text_mode(h_) != 0; }
+  // Nobody sees the viewer's picture now (rda_host_set_picture_paused).
+  void SetPicturePaused(bool paused) {
+    if (h_) rda_host_set_picture_paused(h_, paused ? 1 : 0);
+  }
   void RequestKeyframe() {
     if (h_) rda_host_request_keyframe(h_);
   }
@@ -1094,7 +1103,7 @@ class Viewer {
   Viewer(const Viewer&) = delete;
   Viewer& operator=(const Viewer&) = delete;
 
-  // False (with `error`) for a bad event, or kText to a host too old for it.
+  // False (with `error`) for a bad event, or kText or kMagnify to a host too old for it.
   bool SendInput(const InputEvent& ev, std::string* error = nullptr) {
     const rda_input_event c = detail::ToC(ev);
     return rda_viewer_send_input(v_, &c) == RDA_OK || detail::SetError(error);

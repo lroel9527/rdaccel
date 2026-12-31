@@ -24,6 +24,7 @@
 #include "log/log.h"
 #include "platform.h"
 #include "mac/displays_mac.h"
+#include "mac/gestures_mac.h"
 #include "rdacore/keycodes.h"
 
 namespace rdacore::platform {
@@ -71,6 +72,37 @@ void DeclareUserActivity() {
   const IOReturn r = IOPMAssertionDeclareUserActivity(CFSTR("rdaccel remote input"), kIOPMUserActiveLocal, &id);
   if (r != kIOReturnSuccess) log::Debug("input: IOPMAssertionDeclareUserActivity failed: " + std::to_string(r));
 }
+
+}  // namespace
+
+// A pinch as a trackpad makes it. CoreGraphics has no public call for one:
+// the event type and fields are those of its own gesture events, found by
+// reading events back. AppKit makes an NSEventTypeMagnify of it
+// (tests/test_inject_mac.mm).
+CGEventRef CreatePinchEvent(const InputEvent& ev) {
+  constexpr auto kGestureEvent = static_cast<CGEventType>(29);
+  constexpr auto kHidType = static_cast<CGEventField>(110);
+  constexpr auto kZoomValue = static_cast<CGEventField>(113);
+  constexpr auto kPhase = static_cast<CGEventField>(132);
+  constexpr int64_t kHidZoom = 8;  // kIOHIDEventTypeZoom
+  int64_t phase = 0;               // kCGSGesturePhase*
+  switch (ev.code) {
+    case kGestureBegan: phase = 1; break;
+    case kGestureChanged: phase = 2; break;
+    case kGestureEnded: phase = 4; break;
+    case kGestureCancelled: phase = 8; break;
+  }
+  CGEventRef e = CGEventCreate(nullptr);
+  if (!e) return nullptr;
+  CGEventSetType(e, kGestureEvent);
+  CGEventSetIntegerValueField(e, kHidType, kHidZoom);
+  CGEventSetIntegerValueField(e, kPhase, phase);
+  CGEventSetDoubleValueField(e, kZoomValue, static_cast<double>(ev.delta_y) / kMagnifyOne);
+  CGEventSetFlags(e, Flags(ev.modifiers));
+  return e;
+}
+
+namespace {
 
 void Post(CGEventRef ev) {
   if (!ev) return;
@@ -233,6 +265,16 @@ class MacInjector final : public IInputInjector {
     for (int b = 0; b < 5; ++b) {
       if (held_ & (1u << b)) Post(MouseEvent(false, b, last_));
     }
+    // And a pinch it was in the middle of: the application under it waits
+    // for the end.
+    if (pinching_) {
+      InputEvent end;
+      end.kind = InputKind::kMagnify;
+      end.code = kGestureCancelled;
+      CGEventRef e = CreatePinchEvent(end);
+      if (e) CGEventSetLocation(e, last_);
+      Post(e);
+    }
     if (ime_->switched()) RunOnMain([ime = ime_] { ime->Restore(); }, kMainTimeoutMs);
   }
 
@@ -287,6 +329,14 @@ class MacInjector final : public IInputInjector {
           CGEventSetFlags(e, Flags(ev.modifiers));
         }
         Post(e);
+        return true;
+      }
+      case InputKind::kMagnify: {
+        last_ = Point(ev.x, ev.y);
+        CGEventRef e = CreatePinchEvent(ev);
+        if (e) CGEventSetLocation(e, last_);
+        Post(e);
+        pinching_ = ev.code == kGestureBegan || ev.code == kGestureChanged;
         return true;
       }
       case InputKind::kKeyDown:
@@ -450,6 +500,7 @@ class MacInjector final : public IInputInjector {
   int32_t src_w_ = 1, src_h_ = 1;
   CGPoint last_ = CGPointZero;
   uint32_t held_ = 0;  // bit per CGMouseButton
+  bool pinching_ = false;  // between a pinch's began and its end
   int64_t clicks_ = 1;
   int last_button_ = -1;
   std::chrono::steady_clock::time_point last_click_{};

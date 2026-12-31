@@ -145,8 +145,9 @@ rda_input_event ToC(const rdacore::InputEvent& e) {
 }
 
 bool FromC(const rda_input_event& e, rdacore::InputEvent& o) {
-  if (e.kind < RDA_INPUT_MOUSE_MOVE || e.kind > RDA_INPUT_TEXT) return false;
+  if (e.kind < RDA_INPUT_MOUSE_MOVE || e.kind > RDA_INPUT_MAGNIFY) return false;
   if (e.kind == RDA_INPUT_TEXT && !rdacore::IsUnicodeScalar(e.code)) return false;
+  if (e.kind == RDA_INPUT_MAGNIFY && !rdacore::IsGesturePhase(e.code)) return false;
   o.kind = static_cast<rdacore::InputKind>(e.kind);
   o.x = e.x;
   o.y = e.y;
@@ -930,6 +931,12 @@ void rda_host_request_keyframe(rda_host* h) {
 void rda_host_set_text_mode(rda_host* h, int on) {
   RDA_GUARD_BEGIN
   if (h) h->host->SetTextMode(on != 0);
+  RDA_GUARD_END_VOID
+}
+
+void rda_host_set_picture_paused(rda_host* h, int paused) {
+  RDA_GUARD_BEGIN
+  if (h) h->host->SetPicturePaused(paused != 0);
   RDA_GUARD_END_VOID
 }
 

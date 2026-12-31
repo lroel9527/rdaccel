@@ -37,8 +37,8 @@ struct Counter {
 
 TEST(CApi, Version) {
   EXPECT_EQ(rda_version(), RDA_VERSION);
-  EXPECT_EQ(rda_version(), RDA_MAKE_VERSION(3, 7, 0));
-  EXPECT_STREQ(rda_version_string(), "3.7.0");
+  EXPECT_EQ(rda_version(), RDA_MAKE_VERSION(3, 8, 0));
+  EXPECT_STREQ(rda_version_string(), "3.8.0");
   EXPECT_GT(std::strlen(rda_platform_name()), 0u);
   EXPECT_STREQ(rda_status_str(RDA_ERR_TIMEOUT), "RDA_ERR_TIMEOUT");
   EXPECT_STREQ(rda_status_str(static_cast<rda_status>(-999)), "RDA_ERR_UNKNOWN");
@@ -135,6 +135,7 @@ TEST(CApi, OlderShorterStructsAreAccepted) {
   rda_host_destroy(h);
 
   rda_host_set_text_mode(nullptr, 1);  // no host: nothing happens
+  rda_host_set_picture_paused(nullptr, 1);
   EXPECT_EQ(rda_host_get_text_mode(nullptr), 0);
   full.text_mode = 1;
   ASSERT_EQ(rda_pipe_create(&a, &b), RDA_OK);
@@ -223,6 +224,13 @@ TEST(CApi, HostToViewerWithInput) {
   ASSERT_EQ(rda_viewer_send_input(v, &ev), RDA_OK) << rda_last_error();
   EXPECT_TRUE(WaitUntil([&] { return got.inputs == 2; }));
   EXPECT_EQ(got.last_code, 0x4E2Du);
+  ev.kind = RDA_INPUT_MAGNIFY;  // still with the character's code: no phase of a gesture
+  EXPECT_EQ(rda_viewer_send_input(v, &ev), RDA_ERR_INVALID_ARG);
+  ev.code = RDA_GESTURE_CHANGED;
+  ev.delta_y = RDA_MAGNIFY_ONE / 100;
+  ASSERT_EQ(rda_viewer_send_input(v, &ev), RDA_OK) << rda_last_error();
+  EXPECT_TRUE(WaitUntil([&] { return got.inputs == 3; }));
+  EXPECT_EQ(got.last_code, static_cast<uint32_t>(RDA_GESTURE_CHANGED));
 
   char enc[64];
   EXPECT_GT(rda_host_encoder_name(h, enc, sizeof(enc)), 0u);

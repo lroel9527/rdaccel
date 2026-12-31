@@ -49,8 +49,10 @@ inline constexpr uint64_t kCapAudio = 64;
 // Host: takes AppMessage on Channel::kInput too, in order with the input
 // events around it (an input method's text with the keys after it). 3.2.
 inline constexpr uint64_t kCapInputMessages = 128;
-inline constexpr uint64_t kCapsAll =
-    kCapMessages | kCapTextInput | kCapContextTiles | kCapContextTiles64 | kCapBulk | kCapInputMessages;
+// Host: InputEvent kind kMagnify. 3.8.
+inline constexpr uint64_t kCapMagnify = 256;
+inline constexpr uint64_t kCapsAll = kCapMessages | kCapTextInput | kCapContextTiles | kCapContextTiles64 | kCapBulk |
+                                     kCapInputMessages | kCapMagnify;
 
 enum class MsgType : uint8_t {
   kHello = 1,

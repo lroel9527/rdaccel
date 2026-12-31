@@ -286,6 +286,12 @@ class Host {
   // next frame. Turning it off refreshes the whole picture with exact
   // colours. Thread-safe.
   void SetTextMode(bool on);
+
+  // True: nobody sees the viewer's picture now (its window is hidden), so no
+  // picture is encoded or sent. Frames go on coming in as before; the newest
+  // is kept, and once false again the viewer gets what changed meanwhile, at
+  // once. Input, messages, sound and the cursor go on. Thread-safe.
+  void SetPicturePaused(bool paused);
   bool text_mode() const;
 
   // Sound (1.13). Capture (kSystem, kTest) starts when a viewer that takes

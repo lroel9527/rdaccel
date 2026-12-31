@@ -134,6 +134,10 @@ bool Viewer::SendInput(const InputEvent& ev, std::string* error) {
     if (error) *error = "the host does not take text input (older version)";
     return false;
   }
+  if (ev.kind == InputKind::kMagnify && impl_->link && !(impl_->link->peer_caps() & proto::kCapMagnify)) {
+    if (error) *error = "the host does not take pinches (older version)";
+    return false;
+  }
   impl_->session->SendInput(ev);
   return true;
 }

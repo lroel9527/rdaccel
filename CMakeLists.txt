@@ -10,7 +10,7 @@ if(NOT DEFINED ENV{MACOSX_DEPLOYMENT_TARGET} AND
    (NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET OR CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS 14.2))
   set(CMAKE_OSX_DEPLOYMENT_TARGET "14.2" CACHE STRING "Minimum macOS version" FORCE)
 endif()
-project(rdaccel VERSION 3.7.0 LANGUAGES C CXX)
+project(rdaccel VERSION 3.8.0 LANGUAGES C CXX)
 # Pre-release label ("rc1"), empty for a release. The full version, as the
 # library, the packages and the tag (v1.0.0-rc1) show it, is
 # PROJECT_VERSION[-RDACCEL_PRERELEASE].
@@ -393,6 +393,9 @@ if(RDACCEL_BUILD_TESTS)
   add_executable(rdaccel_platform_tests tests/test_platform_codec.cpp tests/test_api.cpp
     tests/test_capi.cpp)
   target_link_libraries(rdaccel_platform_tests PRIVATE rdaccel_internal GTest::gtest_main)
+  target_sources(rdaccel_platform_tests PRIVATE tests/test_inject_mac.mm)
+  set_source_files_properties(tests/test_inject_mac.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+  target_link_libraries(rdaccel_platform_tests PRIVATE "-framework AppKit")
   if(RDACCEL_AUDIO)
     target_sources(rdaccel_platform_tests PRIVATE tests/test_platform_audio_mac.mm)
     target_compile_options(rdaccel_platform_tests PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)

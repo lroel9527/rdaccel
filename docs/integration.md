@@ -119,7 +119,7 @@ auto injector = rdaccel::Injector::Create(ic, &err);        // 在 Host 之前�
 host.SetInputHandler([&](const rdaccel::InputEvent& ev) { injector->Inject(ev); });
 ```
 
-键盘事件按物理键注入；`kText` 按字符输入，与被控端的键盘布局无关。`Injector` 销毁时会松开还按着的键和鼠标键。`rdaccel_serve --inject` 就是这样用的。
+键盘事件按物理键注入；`kText` 按字符输入，与被控端的键盘布局无关；`kMagnify`（3.8）是触控板的捏合：`delta_y` 是这一次缩放变了多少（1/`RDA_MAGNIFY_ONE`），`code` 是 `RDA_GESTURE_BEGAN`、`CHANGED`、`ENDED` 或 `CANCELLED`。`Injector` 销毁时会松开还按着的键和鼠标键。`rdaccel_serve --inject` 就是这样用的。
 
 **文字输入。** 按键码只描述“按了哪个物理键”，两边键盘布局不同、或者用输入法打中文时就不够了。这时发 `kText`（C：`RDA_INPUT_TEXT`）事件，`code` 是一个 Unicode 字符（码点 1..0x10FFFF，不含代理区），被控端照字面输入，与它自己的布局无关。C++ 里 `viewer->SendText("你好")` 会把 UTF-8 字符串拆成一个字符一个事件；无效的 UTF-8 整串不发。对方是 0.3 及更早的版本、不支持文字输入时（握手里没有这个能力位），发送返回失败（C：`RDA_ERR_UNSUPPORTED`），什么也不发。被控端遇到以后版本新增的输入类型会跳过而不是断开。
 
@@ -137,6 +137,7 @@ host.SetInputHandler([&](const rdaccel::InputEvent& ev) { injector->Inject(ev); 
 | 日志回调（`rda_set_log` / `SetLogHandler`） | 任意库线程，可能并发 | 自己加锁；消息里没有画面、按键或消息内容 |
 | `Host::SubmitFrame` | 调用者的线程，同步编码 | 不能并发调用；返回时这一帧已经发给传输 |
 | `Host::SetCursor`、`SetCursorImage`、`RequestKeyframe`、`stats` | 任意线程 | 线程安全 |
+| `Host::SetPicturePaused`（C：`rda_host_set_picture_paused`） | 任意线程 | 线程安全。接收端的画面没人看得见时设为 true：不编码也不发，恢复后只发变了的部分；对方怎么告诉你由应用消息决定 |
 | `Viewer::SendInput`、`RequestKeyframe`、`stats` | 任意线程 | 线程安全 |
 | `SendMessage`、`state()`（两端） | 任意线程 | 线程安全；大消息会分块，多线程同时发也不会交错 |
 | `rda_host_submit_audio` | 调用者的线程 | 不能并发调用；编码在这个线程上做 |
