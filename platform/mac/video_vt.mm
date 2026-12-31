@@ -111,6 +111,7 @@ class VtHevcEncoder final : public codec::IHevcEncoder {
     SetProp(session_, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel);
     SetIntProp(session_, kVTCompressionPropertyKey_MaxKeyFrameInterval, kKeyFrameInterval);
     SetIntProp(session_, kVTCompressionPropertyKey_ExpectedFrameRate, cfg.fps);
+    fps_now_ = cfg.fps;
     SetRate(session_, cfg.bitrate_bps);
     SetProp(session_, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2);
     SetProp(session_, kVTCompressionPropertyKey_TransferFunction,
@@ -140,6 +141,14 @@ class VtHevcEncoder final : public codec::IHevcEncoder {
   const std::string& last_error() const override { return error_; }
 
   void SetBitrate(int64_t bps) override { SetRate(session_, bps); }
+
+  // (0.01 to 0.03 ms, and a picture takes as long to code whatever is said
+  // here: 5 ms at 1408 x 880, 12 at 2816 x 1760, on an M6.)
+  void SetFrameRate(int fps) override {
+    if (fps <= 0 || fps == fps_now_) return;
+    SetIntProp(session_, kVTCompressionPropertyKey_ExpectedFrameRate, fps);
+    fps_now_ = fps;
+  }
 
   void SetMinQp(int qp) override {
     // Without a floor of its own (min_qp 0) there is nothing to lower.
@@ -297,6 +306,7 @@ class VtHevcEncoder final : public codec::IHevcEncoder {
   bool hardware_ = true;
   bool low_latency_ = false;
   int min_qp_now_ = 0;  // the floor in effect (SetMinQp); cfg_.min_qp at first
+  int fps_now_ = 0;     // the rate it was told last (SetFrameRate); cfg_.fps at first
   bool settings_seen_ = false;  // see SettingsKept()
   std::mutex mu_;
   std::optional<codec::HevcAccessUnit> pending_;

@@ -130,6 +130,26 @@ TEST(PlatformCodec, AnEncoderOfAKindThatWorkedIsNotTriedOutAgain) {
   log::SetSink(nullptr, nullptr, log::Level::kInfo);
 }
 
+// The low-latency encoder shares its bitrate out over the rate it is told.
+// Told 60 on a screen that draws ten pictures a second, it drops the ones
+// after the keyframe (macOS 27.3: 4 of these 10), and what they were to show
+// stays away as long.
+TEST(PlatformCodec, ToldTheRealRateTheEncoderDropsNoPictureAfterAKeyframe) {
+  constexpr int W = 1408, H = 880;
+  std::string err;
+  auto enc = platform::CreateVideoEncoder({W, H, 60, 1'000'000, 24}, &err);
+  ASSERT_TRUE(enc) << err;
+  if (enc->name().find("low-latency") == std::string::npos) GTEST_SKIP() << enc->name();
+  std::vector<uint8_t> px;
+  for (int i = 0; i <= 10; ++i) {
+    capture::RenderSyntheticFrame(static_cast<uint64_t>(i), W, H, px);
+    enc->SetFrameRate(15);
+    const auto au = enc->Encode({px.data(), W, H, W * 4}, 1'000'000 + static_cast<uint64_t>(i) * 100'000, i == 0);
+    EXPECT_TRUE(au) << "picture " << i << " dropped " << enc->last_error();
+    if (au) EXPECT_EQ(au->keyframe, i == 0) << "picture " << i;
+  }
+}
+
 TEST(PlatformCursor, ReadsTheSystemCursor) {
   std::string err;
   auto src = platform::CreateCursorSource(0, &err);

@@ -203,10 +203,13 @@ int Frame(const Args& args) {
 // still_refine_frames; without text mode). Text mode's decisions
 // (HostOptions): --split-cells=0 sends tiles as a whole. --text-video=BPS:
 // text mode's video bitrate (HostOptions::text_video_bps; 0 follows the
-// bandwidth, as up to 3.5.2).
+// bandwidth, as up to 3.5.2). --text-min-fps=N: the least pictures a second
+// its encoders are told (HostOptions::text_min_fps; 0: always the full rate,
+// as up to 3.10.0).
 void SetExperiments(const Args& args, session::HostOptions& o) {
   if (args.has("motion-coarse")) o.text_motion_coarse = static_cast<int>(args.num("motion-coarse", 0));
   if (args.has("text-video")) o.text_video_bps = static_cast<int64_t>(args.num("text-video", 0));
+  o.text_min_fps = static_cast<int>(args.num("text-min-fps", o.text_min_fps));
   o.split_cells = static_cast<int>(args.num("split-cells", o.split_cells));
   o.split_hot = args.num("split-hot", o.split_hot ? 1 : 0) != 0;
   if (args.has("linger-ms")) o.text_linger_us = static_cast<int64_t>(args.num("linger-ms", 0) * 1000);

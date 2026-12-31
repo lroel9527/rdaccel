@@ -43,6 +43,7 @@
 #include "session/encoder_picture.h"
 #include "session/lossless_bucket.h"
 #include "session/picture_mirror.h"
+#include "session/picture_rate.h"
 #include "session/slot_book.h"
 #include "session/steady_hold.h"
 #include "session/tile_ledger.h"
@@ -212,6 +213,20 @@ struct HostOptions {
   // area a real scroll opens over a translucent toolbar and the top rows of
   // the page under it (see RegionBitrate).
   int64_t text_video_bps = 1'000'000;
+  // Text mode: the video encoders are told how many pictures a second really
+  // come (those of the last second), this many at least. VideoToolbox shares
+  // the bitrate out over the rate it is told. Up to 3.10.0 that was always
+  // `fps`, while a desktop has a few pictures a second: a keyframe or a new
+  // page had then spent the budget of many pictures, and the encoder dropped
+  // the next ones, however long it took them to come. On 15 clips at 1 Mbps
+  // it dropped 329 pictures, now 46 (all in one fast scroll); the cells more
+  // than 20 dB from the screen are 24% fewer (switching windows 40%, a
+  // translucent panel 78%), for 2% more traffic. With no lower limit a window
+  // switch costs 32% more traffic instead of 6%: at one picture a second each
+  // may have a whole second's bits. Normal mode keeps `fps`: with enough
+  // bandwidth nothing is dropped there, and this would only cost (12% on
+  // switching windows at 8 Mbps). 0: always `fps`.
+  int text_min_fps = 15;
   // Text mode: the rows a scroll uncovers (horizontal strips, and crumbs up
   // to 16 pixels high, that a move leaves to code in a moving tile) go out
   // losslessly at this many colours, the quick pass, and are sent exactly
@@ -460,11 +475,14 @@ class HostSession {
   void FinishRegions(const std::vector<uint8_t>& busy, const std::vector<uint8_t>& changed, uint64_t now_us);
   void RestRegions(const std::string& why, uint64_t now_us);
   int64_t VideoBitrate() const;
+  // What an encoder is told before the picture captured at `now_us`.
+  int ExpectedRate(PictureRate& pictures, uint64_t now_us) const;
   int64_t RegionBitrate(const Rect& r) const;
   void Send(transport::Channel ch, const proto::Message& m);
 
   transport::ITransport* transport_;
   std::unique_ptr<codec::IHevcEncoder> encoder_;
+  PictureRate pictures_;  // that encoder_ was given
   int32_t width_, height_;
   HostOptions options_;
   tile::TileDiffer differ_;
@@ -553,6 +571,7 @@ class HostSession {
   tile::VideoRegionTracker regions_;
   struct RegionEncoder {
     std::unique_ptr<codec::IHevcEncoder> enc;
+    PictureRate pictures;
     bool need_key = true;
   };
   std::unordered_map<uint8_t, RegionEncoder> region_enc_;

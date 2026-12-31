@@ -44,6 +44,14 @@ class IHevcEncoder {
   // Changes the target bitrate without restarting the stream.
   virtual void SetBitrate(int64_t bps) = 0;
 
+  // How many pictures a second to expect from now on, `fps` of the config
+  // until told otherwise. An encoder that keeps to a bitrate shares it out
+  // over them: told more than come, it takes a picture that is large for
+  // overspending long after its time has passed, and drops the next ones.
+  // Neither restarts the stream nor asks for a keyframe. Encoders that have
+  // no use for it ignore the call.
+  virtual void SetFrameRate(int /*fps*/) {}
+
   // Lowers the QP floor (the quality ceiling) to `qp` for the pictures that
   // follow, or with 0 puts back the one the encoder was created with. For
   // pictures of a still screen, which may be coded finer than moving ones.

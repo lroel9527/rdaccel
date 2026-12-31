@@ -1737,6 +1737,7 @@ void HostSession::PolishStillScreen(Frame& f) {
 bool HostSession::EncodePicture(Frame& f, std::string* error, bool* done) {
   if (!f.key && f.region_tiles.empty()) return true;
   encoder_->SetMinQp(f.still ? options_.still_min_qp : 0);
+  encoder_->SetFrameRate(ExpectedRate(pictures_, f.in.capture_time_us));
   f.au = encoder_->Encode(picture_.view(), f.in.capture_time_us, f.key || f.sharpen);
   f.picture_coded = f.au.has_value();
   if (f.au) {
@@ -2035,6 +2036,12 @@ int64_t HostSession::VideoBitrate() const {
   return options_.bitrate_bps;
 }
 
+int HostSession::ExpectedRate(PictureRate& pictures, uint64_t now_us) const {
+  const int come = pictures.Count(now_us);
+  if (!options_.text_mode || options_.text_min_fps <= 0) return options_.fps;
+  return std::clamp(come, std::min(options_.text_min_fps, options_.fps), options_.fps);
+}
+
 int64_t HostSession::RegionBitrate(const Rect& r) const {
   // Text mode: text_video_bps, like the full-screen encoder. It is the rate
   // below which the encoder drops pictures (HostOptions::text_video_bps),
@@ -2113,6 +2120,7 @@ bool HostSession::EncodeRegions(const capture::CapturedFrame& frame, const std::
                                    static_cast<size_t>(reg.rect.x) * 4,
                                reg.rect.w, reg.rect.h, frame.bgra.stride};
     const uint64_t t0 = capture::MonotonicMicros();
+    re.enc->SetFrameRate(ExpectedRate(re.pictures, frame.capture_time_us));
     auto au = re.enc->Encode(crop, frame.capture_time_us, re.need_key);
     us += capture::MonotonicMicros() - t0;
     if (!au) {

@@ -30,6 +30,7 @@ class FakeEncoder final : public codec::IHevcEncoder {
   bool drop_next = false;  // drop the picture, as VideoToolbox may (no error)
   std::vector<bool> keyframe_requests;
   std::vector<int> min_qp;  // per picture: the floor asked for (0 = the encoder's own)
+  std::vector<int> fps;     // per picture: how many a second it was told last (0 = never told)
   size_t pad = 0;           // extra bytes per picture (a real one is kilobytes)
   size_t* pictures = nullptr;  // counts the pictures produced, if set
   int64_t* bitrate = nullptr;  // the last bitrate set, if set
@@ -37,6 +38,7 @@ class FakeEncoder final : public codec::IHevcEncoder {
 
   std::string name() const override { return "fake"; }
   void SetMinQp(int qp) override { min_qp_now_ = qp; }
+  void SetFrameRate(int n) override { fps_now_ = n; }
   const std::string& last_error() const override { return err_; }
   void SetBitrate(int64_t bps) override {
     if (bitrate) *bitrate = bps;
@@ -53,6 +55,7 @@ class FakeEncoder final : public codec::IHevcEncoder {
     }
     keyframe_requests.push_back(force_keyframe);
     min_qp.push_back(min_qp_now_);
+    fps.push_back(fps_now_);
     if (fail_next) {
       fail_next = false;
       err_ = "simulated encoder failure";
@@ -79,6 +82,7 @@ class FakeEncoder final : public codec::IHevcEncoder {
  private:
   std::string err_;
   int min_qp_now_ = 0;
+  int fps_now_ = 0;
 };
 
 class FakeDecoder final : public codec::IHevcDecoder {
@@ -3496,4 +3500,84 @@ TEST(Session, TextModeLeavesWhatStandsStillInATileThatMovesAsTheViewerHasIt) {
   const uint64_t frames = host.stats().frames_encoded;
   PipeStopper stop{host_end, viewer_end};
   EXPECT_EQ(shown.Differences(px, W, H, frames), "");
+}
+
+TEST(Session, TextModeTellsTheEncoderHowManyPicturesReallyCome) {
+  // VideoToolbox shares the bitrate out over the rate it is told. Up to
+  // 3.10.0 that was 60 whatever came, and on a screen that draws a few
+  // pictures a second the ones after a large one were dropped. The screen
+  // here is noise: every frame makes a picture.
+  constexpr int W = 200, H = 120;
+  uint32_t seed = 1;
+  std::vector<uint8_t> px(static_cast<size_t>(W) * H * 4);
+  uint64_t t = 1'000'000;
+  auto play = [&](session::HostSession& host, int frames, uint64_t every_us) {
+    for (int i = 0; i < frames; ++i, t += every_us) {
+      for (size_t k = 0; k < px.size(); k += 4) {
+        seed = seed * 1664525u + 1013904223u;
+        std::memcpy(&px[k], &seed, 3);
+      }
+      ASSERT_TRUE(host.OnFrame({{px.data(), W, H, W * 4}, {}, t}));
+    }
+  };
+  auto [host_end, viewer_end] = transport::MakeLocalPipe();
+  auto made = std::make_unique<FakeEncoder>();
+  const FakeEncoder& enc = *made;
+  session::HostSession host(host_end.get(), std::move(made), W, H, {.text_mode = true, .fps = 60});
+  play(host, 1, 200'000);
+  ASSERT_EQ(enc.fps.size(), 1u);
+  EXPECT_EQ(enc.fps.back(), 15);  // never less
+  play(host, 10, 200'000);
+  EXPECT_EQ(enc.fps.back(), 15);
+  play(host, 25, 40'000);
+  EXPECT_NEAR(enc.fps.back(), 25, 1);
+  play(host, 70, 16'667);
+  EXPECT_EQ(enc.fps.back(), 60);  // never more than the screen may have
+  play(host, 10, 200'000);
+  EXPECT_EQ(enc.fps.back(), 15);
+  // Normal mode has the bandwidth's bitrate and keeps the full rate.
+  host.SetTextMode(false);
+  play(host, 5, 200'000);
+  EXPECT_EQ(enc.fps.back(), 60);
+  host.SetTextMode(true);
+  play(host, 1, 200'000);
+  EXPECT_EQ(enc.fps.back(), 15);
+  PipeStopper stop{host_end, viewer_end};
+}
+
+TEST(Session, TextModeTellsAVideoAreasEncoderItsOwnRate) {
+  // A film of 30 pictures a second on a screen that otherwise stands still.
+  constexpr int W = 320, H = 256;
+  auto [host_end, viewer_end] = transport::MakeLocalPipe();
+  FakeEncoder* area = nullptr;
+  session::HostOptions opts;
+  opts.text_mode = true;
+  opts.fps = 60;
+  opts.region_encoder_factory = [&](const codec::EncoderConfig&, std::string*) {
+    auto e = std::make_unique<FakeEncoder>();
+    area = e.get();
+    return e;
+  };
+  opts.region_params.window = 4;
+  opts.region_params.min_busy = 2;
+  opts.region_params.confirm = 1;
+  opts.region_params.linger = 3;
+  session::HostSession host(host_end.get(), std::make_unique<FakeEncoder>(), W, H, opts);
+  std::vector<uint8_t> px(static_cast<size_t>(W) * H * 4, 50);
+  uint32_t seed = 1;
+  uint64_t t = 1'000'000;
+  for (int i = 0; i < 60; ++i, t += 33'333) {
+    for (int y = 64; y < 192; ++y) {
+      for (int x = 64; x < 256; ++x) {
+        seed = seed * 1664525u + 1013904223u;
+        std::memcpy(&px[(static_cast<size_t>(y) * W + x) * 4], &seed, 3);
+      }
+    }
+    ASSERT_TRUE(host.OnFrame({{px.data(), W, H, W * 4}, {}, t}));
+  }
+  ASSERT_NE(area, nullptr);
+  ASSERT_GT(area->fps.size(), 31u);
+  EXPECT_EQ(area->fps.front(), 15);
+  EXPECT_NEAR(area->fps.back(), 30, 1);
+  PipeStopper stop{host_end, viewer_end};
 }
