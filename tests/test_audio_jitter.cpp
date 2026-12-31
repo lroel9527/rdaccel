@@ -24,11 +24,14 @@ namespace {
 // A sender and a receiver on one fake clock (the receiver's, in us). The
 // sender's sound card runs `ppm` faster; packets take `delay_ms` plus a
 // uniform 0..jitter_ms, some are lost or duplicated; the receiver plays
-// 5 ms (240 frames) at a time.
+// `read` frames at a time (240: 5 ms).
 struct Sim {
   double ppm = 0;
   int delay_ms = 20, jitter_ms = 0;
   double loss = 0, duplicate = 0;
+  size_t read = 240;
+  uint64_t in_a_row = 0;  // packets lost right after a lost one: no copy is left of the first
+  bool lost_last = false;
   int drop_first_of_spurt = -1;  // this spurt's first packet is lost
   uint64_t stall_from = 0, stall_until = 0;  // nothing arrives in between (it all comes at the end)
   std::mt19937 rng{1};
@@ -50,7 +53,10 @@ struct Sim {
       last_spurt = b[2];
       if (b[2] == drop_first_of_spurt) return;
     }
-    if (u(rng) < loss) return;
+    const bool lost = u(rng) < loss;
+    in_a_row += lost && lost_last;
+    lost_last = lost;
+    if (lost) return;
     const int copies = u(rng) < duplicate ? 2 : 1;
     for (int c = 0; c < copies; ++c) {
       uint64_t at = send_time + static_cast<uint64_t>(delay_ms * 1000 + u(rng) * jitter_ms * 1000);
@@ -63,9 +69,10 @@ struct Sim {
   template <class F>
   void Run(double seconds, F fn) {
     const uint64_t end = now + static_cast<uint64_t>(seconds * 1e6);
-    std::vector<float> buf(240 * 2);
-    while (now < end) {
-      now += 5'000;
+    std::vector<float> buf(read * 2);
+    const uint64_t begin = now;
+    for (uint64_t played = read; now < end; played += read) {
+      now = begin + played * 1'000'000 / 48'000;
       // The sender's clock: (1 + ppm) as fast.
       const double sender_us = static_cast<double>(now) * (1 + ppm * 1e-6);
       while (static_cast<double>(sent) * 1e6 / 48000 < sender_us - 1e6) {
@@ -80,7 +87,7 @@ struct Sim {
         rx.OnPacket(in_flight.begin()->second, in_flight.begin()->first);
         in_flight.erase(in_flight.begin());
       }
-      rx.Read(buf.data(), 240, now, now);
+      rx.Read(buf.data(), read, now, now);
       out.insert(out.end(), buf.begin(), buf.end());
     }
   }
@@ -108,6 +115,75 @@ TEST(AudioJitter, TargetFollowsTheJitter) {
     EXPECT_EQ(st.underruns, settle.underruns) << jitter;
     EXPECT_EQ(st.lost, settle.lost) << jitter;
   }
+}
+
+// A packet is there when its turn comes, however long the packets are and
+// however much the output device takes at once (256 frames is what the player
+// asks for; Bluetooth devices take more).
+TEST(AudioJitter, NothingIsMissingWhenNothingIsLost) {
+  for (int profile : {kProfileFull, kProfileSaver}) {
+    for (int jitter : {0, 8, 15, 20}) {
+      for (size_t read : {256, 512, 1024}) {
+        Sim s(profile);
+        s.jitter_ms = jitter;
+        s.read = read;
+        s.ppm = jitter % 2 ? 200 : -200;
+        s.Tone(12);
+        const auto settled = s.rx.stats();
+        s.Tone(20);
+        const auto st = s.rx.stats();
+        EXPECT_LE(st.lost - settled.lost, 1u) << profile << " " << jitter << " " << read << ", target " << st.target_ms;
+        EXPECT_EQ(st.underruns, settled.underruns) << profile << " " << jitter << " " << read;
+      }
+    }
+  }
+}
+
+// ... and so is the copy of one that was lost, which comes with the next.
+TEST(AudioJitter, CopiesComeInTimeInBothProfiles) {
+  uint64_t losses = 0, heard = 0;
+  for (int profile : {kProfileFull, kProfileSaver}) {
+    for (int jitter : {0, 8, 20}) {
+      for (size_t read : {256, 512}) {
+        Sim s(profile);
+        s.jitter_ms = jitter;
+        s.read = read;
+        s.ppm = -200;
+        s.tx.SetPath(0.02, 0);  // the host sees the loss
+        s.Tone(12);             // the buffer grows by the drift control: slowly
+        const auto settled = s.rx.stats();
+        s.in_a_row = 0;
+        s.loss = 0.02;
+        s.Tone(30);
+        const auto st = s.rx.stats();
+        EXPECT_LE(st.lost - settled.lost, s.in_a_row) << profile << " " << jitter << " " << read << ", target " << st.target_ms;
+        EXPECT_LE(st.target_ms, 55) << profile << " " << jitter << " " << read;
+        losses += 30 * (profile == kProfileFull ? 100 : 50) / 50;
+        heard += st.lost - settled.lost;
+      }
+    }
+  }
+  std::printf("copies: of about %llu packets lost, %llu were missing\n", static_cast<unsigned long long>(losses),
+              static_cast<unsigned long long>(heard));
+}
+
+// The copies cost depth only while they come: a spurt's first packets have
+// them always, and that is no loss.
+TEST(AudioJitter, TheBufferIsAsBeforeWhereNothingIsLost) {
+  Sim s;
+  s.jitter_ms = 3;
+  s.read = 256;
+  for (int i = 0; i < 6; ++i) {
+    s.Tone(1.0);
+    s.Run(0.6, [](int64_t, size_t n, float* o) { std::fill_n(o, n * 2, 0.0f); });  // a new spurt each time
+  }
+  EXPECT_EQ(s.rx.stats().target_ms, 20);
+  s.tx.SetPath(0.02, 0);
+  s.Tone(5);
+  EXPECT_GT(s.rx.stats().target_ms, 22);
+  s.tx.SetPath(0, 0);
+  s.Tone(45);  // the copies stop 30 s after the loss
+  EXPECT_EQ(s.rx.stats().target_ms, 20);
 }
 
 TEST(AudioJitter, LossIsConcealedAndRedRepairsIt) {

@@ -8,11 +8,19 @@
 //   thread): jitter buffer -> Opus decode / loss concealment -> resampler
 //   (drift) -> out
 //
-//   * Target delay: from the packets' relative delays d = (arrival - first
+//   * Target delay: what the buffer holds on average (the level, below).
+//     Jitter J, from the packets' relative delays d = (arrival - first
 //     arrival) - (ts - first ts) / 48 kHz: the 99th percentile of the last
-//     5 s less the minimum of the last 10 s, plus 5 ms, within 20..60 ms
-//     (30 to begin with; up to 200 ms for 30 s after an underrun). Kept
-//     across spurts.
+//     5 s less the minimum of the last 10 s. The target is J + 5 ms, but
+//     never less than it takes for a packet to be there when its turn comes:
+//       J / 2 + one read + half a frame + 2 ms,
+//     as a late packet finds the buffer lower than the average one, the
+//     player takes a read's worth at once, and the level falls by half a
+//     frame below its mean before the next packet comes. While the packets
+//     carry copies (RED: the path loses some), a whole frame more: the copy
+//     of a lost frame comes with the next packet. Until 3.11 that was left
+//     out, and most copies came too late. Within 20..60 ms (30 to begin
+//     with; up to 200 ms for 30 s after an underrun). Kept across spurts.
 //   * A spurt starts playing once a target's worth has arrived (or the spurt
 //     ended, or a target's time has passed).
 //   * A missing frame: Opus loss concealment, at most 5 in a row; then a
@@ -63,13 +71,8 @@ struct ReceiverStats {
 
 class Receiver {
  public:
-  static constexpr double kMinTargetMs = 20, kStartTargetMs = 30, kVoiceMinTargetMs = 35;
-
-  // Null: libopus (CreateLibopusDecoder). min_target_ms: the least the target
-  // delay may be. With 20 ms frames a buffer of 20 ms leaves 10 ms for a
-  // packet to be late, and the copy that repairs a loss (RED) comes 20 ms
-  // after it: kVoiceMinTargetMs leaves 25.
-  explicit Receiver(std::unique_ptr<FrameDecoder> decoder = nullptr, double min_target_ms = kMinTargetMs);
+  // Null: libopus (CreateLibopusDecoder).
+  explicit Receiver(std::unique_ptr<FrameDecoder> decoder = nullptr);
   ~Receiver();
   Receiver(const Receiver&) = delete;
   Receiver& operator=(const Receiver&) = delete;
@@ -98,6 +101,9 @@ class Receiver {
   void Insert(int64_t ts, uint8_t spurt, std::span<const uint8_t> opus, uint64_t arrival, bool copy);
   void NoteDelay(int64_t ts, uint64_t arrival);
   void UpdateTarget(uint64_t now);
+  double NeededMs(double jitter_ms, uint64_t now) const;
+  void NoteRead(size_t frames, uint64_t now);
+  size_t ReadPiece(float* out, size_t frames, uint64_t play_time_us, uint64_t now_us);
   bool TryStart(uint64_t now);
   void DecodeNext(uint64_t now);
   void Stop(bool underrun, uint64_t now);
@@ -146,9 +152,16 @@ class Receiver {
   bool have_first_ = false;
   uint64_t first_arrival_ = 0;
   int64_t first_ts_ = 0;
-  const double min_target_ms_;
-  double target_ms_;
-  double jitter_target_ms_;
+  double target_ms_ = 30;
+  double jitter_target_ms_ = 30;
+  // What the target has to cover besides the jitter (NeededMs). The most
+  // taken at once, over this window of 5 s and the one before; calls that
+  // follow one another at once are one read.
+  size_t read_now_ = 0, read_most_ = 0, read_before_ = 0;
+  uint64_t read_at_ = 0, read_window_ = 0;
+  int frame_samples_ = 480;    // the newest packet's
+  int copies_run_ = 0;         // packets in a row with a copy
+  uint64_t copies_until_ = 0;  // copies are counted on until then
   uint64_t last_target_update_ = 0;
   uint64_t last_underrun_ = 0;
   // Too much buffered since (0 = not).

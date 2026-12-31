@@ -238,7 +238,7 @@ struct Line {
   bool lost_last = false;
   uint64_t in_a_row = 0;  // packets lost right after a lost one: no copy repairs the first of the two
   std::mt19937 rng{1};
-  Receiver rx{Decoder(), Receiver::kVoiceMinTargetMs};
+  Receiver rx{Decoder()};
   std::multimap<uint64_t, Bytes> in_flight;
   uint64_t now = 1'000'000, send_time = 0;
   int64_t sent = 0;
@@ -301,12 +301,13 @@ TEST(Voice, LossIsFilledInAndCopiesRepairIt) {
   EXPECT_EQ(l.rx.stats().underruns, 0u);
   Line r;
   r.tx.SetLoss(0.03);
-  r.Run(1.5);  // the buffer starts a few ms short of its target: a copy may come just too late
+  r.Run(12);  // the buffer grows for the copies, by the drift control
+  const uint64_t before = r.rx.stats().lost;
   r.loss = 0.03;
   r.Run(10);
-  EXPECT_LE(r.rx.stats().lost, r.in_a_row);
+  EXPECT_LE(r.rx.stats().lost - before, r.in_a_row);
   std::printf("voice, 3%% lost: %llu frames filled in without copies, %llu with them (%llu lost two in a row)\n",
-              static_cast<unsigned long long>(l.rx.stats().lost), static_cast<unsigned long long>(r.rx.stats().lost),
+              static_cast<unsigned long long>(l.rx.stats().lost), static_cast<unsigned long long>(r.rx.stats().lost - before),
               static_cast<unsigned long long>(r.in_a_row));
 }
 

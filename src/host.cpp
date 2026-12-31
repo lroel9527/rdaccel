@@ -906,7 +906,7 @@ Host::Host(std::unique_ptr<Transport> transport, HostConfig config)
   if (impl_->config.voice && transport->CarriesDatagrams()) {
     std::string why;
     if (auto decoder = audio::CreateVoiceDecoder(&why)) {
-      impl_->voice = std::make_unique<audio::Receiver>(std::move(decoder), audio::Receiver::kVoiceMinTargetMs);
+      impl_->voice = std::make_unique<audio::Receiver>(std::move(decoder));
     } else {
       log::Warn("host: takes no voice: " + why);
     }

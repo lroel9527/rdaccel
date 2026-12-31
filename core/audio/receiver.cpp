@@ -11,8 +11,13 @@
 namespace rdacore::audio {
 namespace {
 
-constexpr double kMaxTargetMs = 60, kUnderrunMaxTargetMs = 200;
-constexpr double kJitterMarginMs = 5;
+constexpr double kMinTargetMs = 20, kMaxTargetMs = 60, kUnderrunMaxTargetMs = 200, kStartTargetMs = 30;
+constexpr double kJitterMarginMs = 5, kSpareMs = 2;
+constexpr uint64_t kOneReadUs = 2'000, kReadWindowUs = 5'000'000;
+// So many packets in a row with a copy: the path loses. (The first five of a
+// spurt have one in any case.)
+constexpr int kCopiesRun = 10;
+constexpr uint64_t kCopiesHoldUs = 5'000'000;
 constexpr uint64_t kJitterWindowUs = 5'000'000, kMinWindowUs = 10'000'000;
 constexpr uint64_t kUnderrunHoldUs = 30'000'000;
 constexpr uint64_t kIdleAfterUs = 100'000;  // no packets: the spurt is over
@@ -45,14 +50,11 @@ struct Receiver::Frame {
   uint8_t data[kMaxOpusFrame];
 };
 
-Receiver::Receiver(std::unique_ptr<FrameDecoder> decoder, double min_target_ms)
+Receiver::Receiver(std::unique_ptr<FrameDecoder> decoder)
     : ring_(new Slot[kRingSlots]),
       frames_(new Frame[kFrames]),
       dec_(decoder ? std::move(decoder) : CreateLibopusDecoder()),
-      resampler_(kChannels, 16384),
-      min_target_ms_(min_target_ms),
-      target_ms_(std::max(kStartTargetMs, min_target_ms)),
-      jitter_target_ms_(target_ms_) {
+      resampler_(kChannels, 16384) {
   pcm_.assign(static_cast<size_t>(kMaxFrameSamples) * kChannels, 0.0f);
   fade_.assign(static_cast<size_t>(kCrossfade) * kChannels, 0.0f);
   delays_.resize(kDelays);
@@ -211,6 +213,9 @@ void Receiver::Drain(uint64_t now) {
     if (playing_ && p->spurt == cur_spurt_) {
       NoteLevel(dec_->Samples(p->main), s.arrival, now);
     }
+    frame_samples_ = std::max(dec_->Samples(p->main), 1);
+    copies_run_ = p->red.empty() ? 0 : copies_run_ + 1;
+    if (copies_run_ >= kCopiesRun) copies_until_ = s.arrival + kCopiesHoldUs;
     if (!p->red.empty()) {
       const int rs = dec_->Samples(p->red);
       if (rs > 0) Insert(ts - rs, p->spurt, p->red, s.arrival, true);
@@ -222,6 +227,28 @@ void Receiver::Drain(uint64_t now) {
     }
   }
   ring_read_.store(r, std::memory_order_release);
+}
+
+// The mean level at which a packet, or the copy of a lost one, is there when
+// its turn comes (receiver.h, "Target delay").
+double Receiver::NeededMs(double jitter_ms, uint64_t now) const {
+  const double frame = frame_samples_ * 1000.0 / kSampleRate;
+  const double read = static_cast<double>(std::max(read_most_, read_before_)) * 1000.0 / kSampleRate;
+  return jitter_ms / 2 + read + frame / 2 + (now < copies_until_ ? frame : 0) + kSpareMs;
+}
+
+void Receiver::NoteRead(size_t frames, uint64_t now) {
+  if (now - std::min(now, read_at_) > kOneReadUs) {
+    read_at_ = now;
+    read_now_ = 0;
+  }
+  read_now_ += frames;
+  if (now - std::min(now, read_window_) > kReadWindowUs) {
+    read_window_ = now;
+    read_before_ = read_most_;
+    read_most_ = 0;
+  }
+  read_most_ = std::max(read_most_, read_now_);
 }
 
 void Receiver::UpdateTarget(uint64_t now) {
@@ -245,7 +272,7 @@ void Receiver::UpdateTarget(uint64_t now) {
     std::nth_element(scratch_.begin(), scratch_.begin() + static_cast<std::ptrdiff_t>(k),
                      scratch_.begin() + static_cast<std::ptrdiff_t>(n));
     const double jitter_ms = static_cast<double>(scratch_[k] - lowest) / 1000.0;
-    jitter_target_ms_ = std::clamp(jitter_ms + kJitterMarginMs, min_target_ms_, cap);
+    jitter_target_ms_ = std::clamp(std::max(jitter_ms + kJitterMarginMs, NeededMs(jitter_ms, now)), kMinTargetMs, cap);
   } else {
     jitter_target_ms_ = std::min(std::max(jitter_target_ms_, kStartTargetMs), cap);
   }
@@ -299,7 +326,9 @@ void Receiver::StartOver() {
   unwrap_ = TsUnwrapper{};
   delays_head_ = delays_count_ = 0;
   have_first_ = false;
-  target_ms_ = jitter_target_ms_ = std::max(kStartTargetMs, min_target_ms_);
+  target_ms_ = jitter_target_ms_ = kStartTargetMs;
+  copies_run_ = 0;
+  copies_until_ = 0;
   last_target_update_ = last_underrun_ = over_since_ = 0;
   out_since_tick_ = level_head_ = level_count_ = 0;
   level_ms_ = integral_ = ppm_ = 0;
@@ -469,6 +498,7 @@ void Receiver::Drift(uint64_t now) {
 
 size_t Receiver::Read(float* out, size_t frames, uint64_t play_time_us, uint64_t now_us) {
   if (play_time_us == 0) play_time_us = now_us;
+  NoteRead(frames, now_us);
   // A large request in pieces the resampler's buffer holds (whatever a
   // caller asks for: its input is a few frames of Opus per piece).
   constexpr size_t kPiece = 2048;
@@ -476,10 +506,14 @@ size_t Receiver::Read(float* out, size_t frames, uint64_t play_time_us, uint64_t
     size_t sound = 0;
     for (size_t done = 0; done < frames; done += kPiece) {
       const size_t n = std::min(kPiece, frames - done);
-      sound += Read(out + done * kChannels, n, play_time_us + done * 1'000'000 / kSampleRate, now_us);
+      sound += ReadPiece(out + done * kChannels, n, play_time_us + done * 1'000'000 / kSampleRate, now_us);
     }
     return sound;
   }
+  return ReadPiece(out, frames, play_time_us, now_us);
+}
+
+size_t Receiver::ReadPiece(float* out, size_t frames, uint64_t play_time_us, uint64_t now_us) {
   if (restart_.exchange(false)) StartOver();
   Drain(now_us);
   // How late the sound plays against the picture: the sample that reaches

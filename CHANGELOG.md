@@ -8,13 +8,28 @@
 次版本：语音从接收端传到 host。C ABI 只加不改，新旧版本互通；两边都是 3.11 才有语音，画面和声音不受影响。
 
 - **编解码**用 macOS 自带的 Opus（AudioToolbox），48 kHz 单声道、20 ms 一帧、32 kbps。没有再用一次库里的 libopus：两头都是 Mac，系统自己的更准（频谱误差 1.47 dB，libopus 1.53），延迟也小 2.5 ms。两者互通，测试里用 libopus 解一遍。
-- **传输**和声音共用包格式、数据报、加密和抖动缓冲。`rda_viewer_config.voice`、`rda_host_config.voice`、`rda_viewer_submit_voice`、`rda_viewer_end_voice`、`rda_viewer_set_voice_bitrate`、`rda_host_read_voice`，统计里加 `voice_*`。模拟网络单程 20 ms、抖动 8 ms 时，说出来到 host 读到约 66 ms；丢 3% 时副本把没有连着丢的都补上。
+- **传输**和声音共用包格式、数据报、加密和抖动缓冲。`rda_viewer_config.voice`、`rda_host_config.voice`、`rda_viewer_submit_voice`、`rda_viewer_end_voice`、`rda_viewer_set_voice_bitrate`、`rda_host_read_voice`，统计里加 `voice_*`。模拟网络单程 20 ms、抖动 8 ms 时，说出来到 host 读到约 62 ms；丢 3% 时副本把没有连着丢的都补上。
 - **麦克风**是可选模块（`rda_microphone_*`）：只在应用打开到关闭之间开着。先直接收音，零点几秒就有；系统的消除回声要几秒才准备好，好了自动换过去，不断也不重复；它不能用就一直直接收音。
 - `RDACCEL_AUDIO_NULL_INPUT=1`：麦克风模块不打开任何设备，给算出来的信号。CTest 一律设上。
 
+### 声音：补丢包的副本以前多半来晚了
+
+接收端的缓冲该留多深，以前只看网络抖动。还有三样没有算：播放设备一次取走多少，一包多长，补丢包的副本要晚一整包才到。省流量档位一包 20 ms（普通 10 ms），差得最多。现在都算进去；副本只在路径丢包时才有，所以也只在那时多留一包。
+
+模拟网络，播放器一次取 256 帧，每格 120 秒：
+
+| | 丢 2% 时没有补上的 | 不丢包时来不及播的 | 目标延迟 |
+| --- | --- | --- | --- |
+| 普通，抖动 8 ms | 254 个里 98 → 6 | 0 → 0 | 20 → 丢包时 27 ms |
+| 普通，抖动 20 ms | 254 个里 78 → 6 | 0 → 0 | 25 → 丢包时 33 ms |
+| 省流量，抖动 8 ms | 128 个里 128 → 4 | 6000 包里 36 → 0 | 20 → 22，丢包时 42 ms |
+| 省流量，抖动 15 ms | | 6000 包里 462 → 0 | 20 → 25 ms |
+
+剩下的 6 个和 4 个是连着丢了两包，副本也丢了。设备一次取得更多时（蓝牙耳机）以前更差，普通档位也会断；现在一样是 0。普通档位、不丢包、一次取 256 帧时，和以前逐样本相同。
+
 消除回声和直接收音这两部分要真的麦克风，这里只编译和测过切换的逻辑，没有在真设备上跑过。
 
-测试：`VoiceCodec.*`、`VoiceSender.*`、`Voice.*`、`MicrophoneMix.*`、`CApi.AVoice*`、`CApi.TheMicrophoneInATestIsAComputedSignal`；声音和语音的测试在 ASan/UBSan 和 TSan 下也跑过。
+测试：`AudioJitter.NothingIsMissingWhenNothingIsLost`、`CopiesComeInTimeInBothProfiles`、`TheBufferIsAsBeforeWhereNothingIsLost`；`VoiceCodec.*`、`VoiceSender.*`、`Voice.*`、`MicrophoneMix.*`、`CApi.AVoice*`、`CApi.TheMicrophoneInATestIsAComputedSignal`；声音和语音的测试在 ASan/UBSan 和 TSan 下也跑过。
 
 ## 3.10.1
 
