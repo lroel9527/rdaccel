@@ -44,6 +44,7 @@
 #include "session/lossless_bucket.h"
 #include "session/picture_mirror.h"
 #include "session/slot_book.h"
+#include "session/steady_hold.h"
 #include "session/tile_ledger.h"
 #include "tile/motion.h"
 #include "tile/tile_cache.h"
@@ -226,6 +227,10 @@ struct HostOptions {
   // earlier scroll position stayed put while the page moved, and text came
   // out smeared along the scroll. 0: video, as in 3.6.0 and 3.6.1.
   int text_motion_coarse = 4;
+  // Text mode: a small thing that changes all the time (a spinner, a label
+  // that shimmers) is shown at most this many times a second (see
+  // session/steady_hold.h). 0 = with every frame, as up to 3.6.5.
+  int text_steady_fps = 8;
   // Text mode's tiles (2..16 colours) go through the context model
   // (codec/context_tiles.h), about half the bytes of deflate on text. Only
   // for a viewer that decodes it (proto::kCapContextTiles); see
@@ -288,6 +293,11 @@ class HostSession {
     options_.context_tiles_64 = on && up_to_64;
   }
 
+  // The viewer's user is scrolling or dragging something: nothing on the
+  // screen is held back as decoration (HostOptions::text_steady_fps), as it
+  // may be what is being moved. Not thread-safe against OnFrame.
+  void SetHandsOn(bool on) { hands_on_ = on; }
+
   // Makes the next encoded frame a keyframe.
   void RequestKeyframe() { force_keyframe_ = true; }
   // Sends the stream's Hello again (thread-safe), for a viewer that
@@ -298,7 +308,8 @@ class HostSession {
   // keyframe, video tiles of a picture the encoder dropped, tiles waiting to
   // be sent losslessly or still refining, poor video to be taken again, a
   // video area that is open (it closes, and its picture is sharpened, only
-  // on a frame). A source that
+  // on a frame), what is held back because it keeps changing (it may have
+  // stopped). A source that
   // stops delivering frames while the screen is static (ScreenCaptureKit)
   // would leave them at video quality, or stale, until the next change (a
   // paused video stayed at the area's quality); the Host re-submits the last
@@ -360,7 +371,11 @@ class HostSession {
   // The screen as of the last frame passed to OnFrame (BGRA, rows of
   // width * 4 bytes), e.g. to encode a requested keyframe when no new frame
   // comes. Not thread-safe against OnFrame.
-  const std::vector<uint8_t>& last_frame() const { return prev_; }
+  std::vector<uint8_t> last_frame() const {
+    std::vector<uint8_t> px = prev_;
+    steady_.Restore(px);  // (the session was given what is held back as it was before)
+    return px;
+  }
   int32_t width() const { return width_; }
   int32_t height() const { return height_; }
 
@@ -374,6 +389,8 @@ class HostSession {
   // in host_session.cpp).
   struct Frame;
 
+  // The frame with what keeps changing held back (text mode).
+  const capture::CapturedFrame& HoldSteady(const capture::CapturedFrame& in);
   // OnFrame's stages, in order (see OnFrame).
   void BeginFrame(Frame& f);
   void TrackAreas(Frame& f);
@@ -430,7 +447,8 @@ class HostSession {
   // What work_pending reports besides poor video.
   bool WorkOwed() const {
     return force_keyframe_ || !carry_video_tiles_.empty() || ledger_.owed_count() > 0 || ledger_.refining() > 0 ||
-           polish_owed_ || coarse_count_ > 0 || rough_waiting_ || !pending_sharpen_.empty() || !regions_.regions().empty();
+           polish_owed_ || coarse_count_ > 0 || rough_waiting_ || !pending_sharpen_.empty() ||
+           !regions_.regions().empty() || steady_.holding();
   }
   void OnReceive(transport::Channel ch, std::span<const uint8_t> bytes);
   size_t TileIndex(const tile::TileChange& c) const { return static_cast<size_t>(c.row) * differ_.cols() + c.col; }
@@ -480,6 +498,9 @@ class HostSession {
   // The previous frame as captured (updated tile by tile as tiles are
   // coded), for move detection and what the tile cache stores.
   std::vector<uint8_t> prev_;
+  // Text mode: holds back what keeps changing (session/steady_hold.h).
+  SteadyHold steady_;
+  bool hands_on_ = false;
   // The viewer's tile cache (session/slot_book.h).
   SlotBook slots_;
   // Video tiles of a picture the encoder dropped, listed with the next one.

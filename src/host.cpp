@@ -250,6 +250,17 @@ struct Host::Impl {
   static constexpr int kTextCursorHz = 60;
   std::atomic<bool> text_mode{false};
   bool text_applied = false;
+  // What the viewer's user does with wheel and buttons (HostSession::
+  // SetHandsOn): buttons down, and when one was last let go or the wheel
+  // last turned. (A scroll goes on by itself for a moment.)
+  static constexpr uint64_t kHandsOnUs = 500'000;
+  std::atomic<int> buttons_down{0};
+  std::atomic<uint64_t> hands_on_us{0};
+  void NoteInput(const proto::InputEvent& in) {
+    if (in.kind == InputKind::kMouseDown) ++buttons_down;
+    if (in.kind == InputKind::kMouseUp && buttons_down > 0) --buttons_down;
+    if (in.kind == InputKind::kMouseUp || in.kind == InputKind::kScroll) hands_on_us = capture::MonotonicMicros();
+  }
   int64_t StartBitrate() const { return config.bitrate_bps; }
 
   mutable std::mutex mu;  // guards the fields below
@@ -266,6 +277,7 @@ struct Host::Impl {
   // From the link (transport thread): input and keyframe requests.
   void OnPeerMessage(const proto::Message& m) {
     if (auto* in = std::get_if<proto::InputEvent>(&m)) {
+      NoteInput(*in);
       InputHandler fn;
       {
         std::lock_guard<std::mutex> l(mu);
@@ -425,6 +437,7 @@ struct Host::Impl {
     }
     old_session.reset();  // before the gate points at the next viewer
     skipped_px.clear();
+    buttons_down = 0;  // (one that left with a button down never lets go)
     rate.reset();
     datagram_rate_time = 0;
     datagram_bps = 0;
@@ -770,6 +783,8 @@ struct Host::Impl {
     if (text_applied) {
       const uint64_t caps = CurrentLink()->peer_caps();
       session->SetContextTiles((caps & proto::kCapContextTiles) != 0, (caps & proto::kCapContextTiles64) != 0);
+      const uint64_t now = capture::MonotonicMicros();
+      session->SetHandsOn(buttons_down > 0 || (hands_on_us != 0 && now - std::min(now, hands_on_us.load()) < kHandsOnUs));
     }
     if (!session->OnFrame(*in, &err)) {
       if (error) *error = err;

@@ -59,6 +59,7 @@ HostSession::HostSession(transport::ITransport* transport,
       options_(options),
       picture_(width, height),
       prev_(static_cast<size_t>(width) * height * 4, 0),
+      steady_(options.text_steady_fps),
       regions_(options.region_params),
       next_frame_id_(options.first_frame_id) {
   if (options_.own_receiver) {
@@ -208,9 +209,18 @@ struct HostSession::Frame {
   }
 };
 
+const capture::CapturedFrame& HostSession::HoldSteady(const capture::CapturedFrame& in) {
+  if (!options_.text_mode || !options_.lossless || force_keyframe_ || in.bgra.width != width_ || in.bgra.height != height_) {
+    steady_.Reset();
+    return in;
+  }
+  return steady_.Filter(in, prev_, hands_on_);
+}
+
 // A frame goes through these stages. Most frames of a still screen stop
 // after the planning: nothing changed and nothing is owed.
-bool HostSession::OnFrame(const capture::CapturedFrame& in, std::string* error) {
+bool HostSession::OnFrame(const capture::CapturedFrame& captured, std::string* error) {
+  const capture::CapturedFrame& in = HoldSteady(captured);
   Frame f(in);
   f.tracing = static_cast<bool>(options_.trace);
   BeginFrame(f);

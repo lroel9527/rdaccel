@@ -109,6 +109,7 @@ set(RDACCEL_SOURCES
   core/net/reliable_transport.cpp
   core/net/fec.cpp
   core/session/host_session.cpp
+  core/session/steady_hold.cpp
   core/session/tile_ledger.cpp
   core/session/encoder_picture.cpp
   core/session/slot_book.cpp
@@ -366,7 +367,7 @@ if(RDACCEL_BUILD_TESTS)
     tests/test_keycodes.cpp
     tests/test_secure_transport.cpp
     tests/test_text_cells.cpp
-    tests/test_text_cell.cpp
+    tests/test_steady_hold.cpp tests/test_text_cell.cpp
   )
   # text_cells.h is a header of the clip tool (tools/clip), not of the library.
   set_source_files_properties(tests/test_text_cells.cpp PROPERTIES

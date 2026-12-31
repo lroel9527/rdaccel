@@ -2539,6 +2539,45 @@ TEST(Session, TextModeKeepsTextExactBesideSomethingThatKeepsMoving) {
   EXPECT_FALSE(rig.host->work_pending());
 }
 
+TEST(Session, TextModeShowsASpinnerAFewTimesASecondAndItsLastPicture) {
+  // A spinner drawn 30 times a second in a page of text: sent with every
+  // frame while it is new, eight times a second once it has gone on for a
+  // while. When it stops, a frame is asked for, and brings what it shows.
+  uint64_t bytes[2] = {};
+  for (const bool limit : {false, true}) {
+    TextRig rig({.text_mode = true, .text_steady_fps = limit ? 8 : 0});
+    uint32_t seed = 5;
+    FillStrokes(rig.px, TextRig::W, {0, 0, TextRig::W, TextRig::H}, seed);
+    rig.Frame();
+    rig.Settle();
+    const Rect spinner{64, 32, 16, 16};  // (one of the 128 cells: under the share that may change)
+    const auto turn = [&](int frames) {
+      for (int f = 0; f < frames; ++f) {
+        FillStrokes(rig.px, TextRig::W, spinner, seed);
+        rig.Frame();
+      }
+    };
+    turn(3 * TextRig::kFps);
+    const auto before = rig.host->stats();
+    turn(4 * TextRig::kFps);
+    bytes[limit] = rig.host->stats().lossless_bytes - before.lossless_bytes;
+    if (limit) {
+      while (rig.Diff(spinner) == 0) turn(1);
+      EXPECT_TRUE(rig.host->work_pending());
+      // As the Host's idle loop: the session's last frame once more, which
+      // is the screen as it is, not as the viewer was given it.
+      const std::vector<uint8_t> last = rig.host->last_frame();
+      EXPECT_EQ(last, rig.px);
+      rig.t += 100'000;
+      rig.host->OnFrame({{last.data(), TextRig::W, TextRig::H, TextRig::W * 4}, {}, rig.t});
+    }
+    EXPECT_EQ(rig.Diff({0, 0, TextRig::W, TextRig::H}), 0u);
+    rig.Settle();
+    EXPECT_FALSE(rig.host->work_pending());
+  }
+  EXPECT_LT(bytes[1] * 3, bytes[0]);
+}
+
 TEST(Session, TextModeSendsTextOnASoftBackgroundLosslessly) {
   // A bar that lets what is behind it shine through: no two columns of its
   // background are quite the same, and strokes on it. As video (up to 3.6.5)
