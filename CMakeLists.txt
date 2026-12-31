@@ -367,6 +367,7 @@ if(RDACCEL_BUILD_TESTS)
     tests/test_keycodes.cpp
     tests/test_secure_transport.cpp
     tests/test_text_cells.cpp
+    tests/test_tile_ledger.cpp
     tests/test_steady_hold.cpp tests/test_text_cell.cpp
     tests/test_recovery.cpp
   )

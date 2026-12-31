@@ -137,7 +137,7 @@ soft 格再按这一格在原画面上有几种颜色分开：最多 16 种、17
 - 40 dB 以内高，exact + sharp 低：记账把文字说得比实际差（比如上面缓存槽的例子）。
 - 两个数差不多：记账和像素一致，exact + sharp 可信。
 
-两个数不会完全相等：减色后的 sharp 格合起来的 PSNR 在 45 dB 左右，但其中有一部分单格低于 40 dB；反过来，来自视频的 soft 格有的也在 40 dB 以上。`idle`、`typing` 两个片段在文字模式下，exact + sharp 是 99.5%、97.5%，40 dB 以内是 90.9%、93.7%；按 3.0.1 的规则（`--split-cells=0 --text-refine=1`）是 78.0%、76.4% 和 81.2%、84.7%。要看的是同一个片段在两种设置之间两个数是不是往同一个方向变，而不是两个数的绝对差。
+两个数不会完全相等：减色后的 sharp 格合起来的 PSNR 在 45 dB 左右，但其中有一部分单格低于 40 dB；反过来，来自视频的 soft 格有的也在 40 dB 以上。`idle`、`typing` 两个片段在文字模式下，exact + sharp 是 99.5%、97.5%，40 dB 以内是 90.9%、93.7%；按 3.0.1 的规则（不拆格、照普通模式细修）是 78.0%、76.4% 和 81.2%、84.7%。要看的是同一个片段在两种设置之间两个数是不是往同一个方向变，而不是两个数的绝对差。
 
 ### 文字变化后多久清楚：`changed text cells until exact or sharp:` 一行
 
@@ -149,7 +149,7 @@ soft 格再按这一格在原画面上有几种颜色分开：最多 16 种、17
 
 | 项 | 含义 |
 | --- | --- |
-| keyframes | 关键帧，以及结束渐进关键帧的那一幅（文字模式 3.5.1 起没有这一幅，除非 `--text-refine=1`） |
+| keyframes | 关键帧，以及结束渐进关键帧的那一幅（文字模式 3.5.1 起没有这一幅） |
 | new content | 新内容：对端从这幅画面取的新矩形 |
 | refinement | 普通细修：视频块编过以后，对端从后面几幅画面继续取（`HostOptions::refine_frames`） |
 | still polish | 屏幕快静止时，以更低的 QP 下限再取几幅（`HostOptions::still_refine_frames`） |
@@ -176,7 +176,7 @@ soft 格再按这一格在原画面上有几种颜色分开：最多 16 种、17
 
 ### 实验选项
 
-`--refine=N` 和 `--still-refine=N` 改 `HostOptions::refine_frames`、`still_refine_frames`（默认 8、60），用来看细修和静止细修花多少、换来多少。`refine` 为 0 时不细修，静止细修也一起关掉。文字模式默认不细修（`text_refine`），这两项要和 `--text-refine=1` 一起才对文字模式起作用。`--text-video=BPS` 改文字模式的视频码率（`HostOptions::text_video_bps`，默认 1000000；0 = 跟着带宽，3.5.2 之前的做法）。`--motion-coarse=N` 改滚动露出的行在动时的颜色数（`HostOptions::text_motion_coarse`，默认 4；0 = 走视频）。`--dump-at=MS,MS,...` 和 `--dump=PREFIX` 一起，把片段开始后这些时刻的屏幕和接收端画面存成 `PREFIX-MS-screen.ppm`、`-viewer.ppm`，用来看运动途中的样子（和 `--dump` 一样只留在本机）。结果里的 `encoder: N pictures dropped` 是编码器自己丢掉的画面数（码率低时 VideoToolbox 会丢）。
+`--refine=N` 和 `--still-refine=N` 改 `HostOptions::refine_frames`、`still_refine_frames`（默认 8、60），用来看细修和静止细修花多少、换来多少。`refine` 为 0 时不细修，静止细修也一起关掉。文字模式不细修，这两项对它没有作用。`--text-video=BPS` 改文字模式的视频码率（`HostOptions::text_video_bps`，默认 1000000；0 = 跟着带宽，3.5.2 之前的做法）。`--motion-coarse=N` 改滚动露出的行在动时的颜色数（`HostOptions::text_motion_coarse`，默认 4；0 = 走视频）。`--dump-at=MS,MS,...` 和 `--dump=PREFIX` 一起，把片段开始后这些时刻的屏幕和接收端画面存成 `PREFIX-MS-screen.ppm`、`-viewer.ppm`，用来看运动途中的样子（和 `--dump` 一样只留在本机）。结果里的 `encoder: N pictures dropped` 是编码器自己丢掉的画面数（码率低时 VideoToolbox 会丢）。
 
 文字模式的几项决定（`HostOptions`，见 [架构](architecture.md) 的“文字模式”）：
 
@@ -184,10 +184,7 @@ soft 格再按这一格在原画面上有几种颜色分开：最多 16 种、17
 | --- | --- | --- |
 | `--split-cells=N` | 16 | `split_cells`：整块放不进调色板的块按 16 × 16 的格拆，非文字格最多 N 色才无损；0 = 不拆 |
 | `--split-hot=1` | 0 | `split_hot`：上一帧也变了的块也立刻拆 |
-| `--text-refine=1` | 0 | `text_refine`：文字模式也照普通模式细修和打磨 |
 | `--linger-ms=N` | 100 | `text_linger_us`：文字模式下视频区域不再变化多久后关闭（毫秒；0 = 照普通模式的 250 ms） |
-
-`--split-cells=0 --text-refine=1` 按 3.0.1 的规则决定（视频区域的改动除外，见 [CHANGELOG](../CHANGELOG.md) 3.1.0）。
 
 文字模式量视频（3.5，见 [架构](architecture.md) 的“文字模式”）：
 
@@ -260,8 +257,8 @@ tools/clip/compare.sh v1.9.5 clips
 ## 对比几种设置
 
 ```sh
-tools/clip/compare_runs.py base='--text=1' exp='--text=1 --split-cells=0 --text-refine=1'
-tools/clip/compare_runs.py --only idle,typing --markdown base='--text=1' old='--text=1 --split-cells=0 --text-refine=1'
+tools/clip/compare_runs.py base='--text=1' exp='--text=1 --split-cells=0'
+tools/clip/compare_runs.py --only idle,typing --markdown base='--text=1' old='--text=1 --split-cells=0'
 ```
 
 和 `compare.sh` 不同，这里只用当前构建的 `rdaccel_clip`，比的是同一份代码在不同选项下的结果。每个 `NAME='ARGS'` 是一种设置，ARGS 原样交给 `eval`（文字模式要自己加 `--text=1`），第一种是参照。片段默认是 `clips/` 里所有的 `*.clip`，`--only` 只跑列出的几个（不带 `.clip`）；`--clips`、`--bin` 改片段目录和程序。一个接一个跑（硬件编码器是共用的）。

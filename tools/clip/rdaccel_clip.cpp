@@ -10,7 +10,7 @@
 //       One of the example scenes (examples/scenes.h: idle typing scroll drag
 //       zoom video pause) as a clip, at 60 Hz.
 //   rdaccel_clip eval CLIP [--text=0] [--bitrate=8000000] [--label=NAME] [--csv=FRAMES.csv] [--focus=x,y,w,h]
-//                     [--refine=N] [--still-refine=N] [--split-cells=N] [--split-hot=1] [--text-refine=1] [--cells=1]
+//                     [--refine=N] [--still-refine=N] [--split-cells=N] [--split-hot=1] [--cells=1]
 //       Sends the clip through a host and a viewer with the platform's video
 //       encoder and decoder, as the Host does it: each frame when the screen
 //       changed, and the last one every 100 ms while something is owed.
@@ -25,7 +25,7 @@
 //       Frame N of the clip as a PPM, to look at what was recorded;
 //       --textmap=1 dims what is not counted as text.
 //   rdaccel_clip decisions CLIP --out=FILE [--text=0] [--bitrate=8000000] [--fps=60] [--perturb=1]
-//                          [--refine=N] [--still-refine=N] [--split-cells=N] [--split-hot=1] [--text-refine=1] [--linger-ms=N]
+//                          [--refine=N] [--still-refine=N] [--split-cells=N] [--split-hot=1] [--linger-ms=N]
 //       Plays the clip into a host as eval does, with a fake encoder whose
 //       pictures depend only on its input and no viewer, and writes one line
 //       per frame of what the host decided (what it sent on each channel, as
@@ -76,10 +76,10 @@ int Usage() {
                "usage: rdaccel_clip record OUT.clip [--seconds=60] [--display=0] [--fps=60]\n"
                "       rdaccel_clip render OUT.clip --scenario=NAME [--background=SCREEN.ppm] [--seconds=20]\n"
                "       rdaccel_clip eval CLIP [--text=0] [--bitrate=8000000] [--label=NAME] [--csv=FRAMES.csv] [--focus=x,y,w,h]\n"
-               "                    [--refine=N] [--still-refine=N] [--split-cells=N] [--split-hot=1] [--text-refine=1] [--cells=1]\n"
+               "                    [--refine=N] [--still-refine=N] [--split-cells=N] [--split-hot=1] [--cells=1]\n"
                "       rdaccel_clip frame CLIP --index=N --out=FRAME.ppm [--textmap=1]\n"
                "       rdaccel_clip decisions CLIP --out=FILE [--text=0] [--bitrate=8000000] [--fps=60] [--perturb=1]\n"
-               "                    [--refine=N] [--still-refine=N] [--split-cells=N] [--split-hot=1] [--text-refine=1] [--linger-ms=N]\n");
+               "                    [--refine=N] [--still-refine=N] [--split-cells=N] [--split-hot=1] [--linger-ms=N]\n");
   return 2;
 }
 
@@ -200,8 +200,8 @@ int Frame(const Args& args) {
 
 // The experiments eval and decisions take. How much the refinement and the
 // still-screen polish cost and give (HostOptions::refine_frames,
-// still_refine_frames). Text mode's decisions (HostOptions): --split-cells=0
-// --text-refine=1 is text mode as it was up to rdaccel 3.0.1. --text-video=BPS:
+// still_refine_frames; without text mode). Text mode's decisions
+// (HostOptions): --split-cells=0 sends tiles as a whole. --text-video=BPS:
 // text mode's video bitrate (HostOptions::text_video_bps; 0 follows the
 // bandwidth, as up to 3.5.2).
 void SetExperiments(const Args& args, session::HostOptions& o) {
@@ -209,7 +209,6 @@ void SetExperiments(const Args& args, session::HostOptions& o) {
   if (args.has("text-video")) o.text_video_bps = static_cast<int64_t>(args.num("text-video", 0));
   o.split_cells = static_cast<int>(args.num("split-cells", o.split_cells));
   o.split_hot = args.num("split-hot", o.split_hot ? 1 : 0) != 0;
-  o.text_refine = args.num("text-refine", o.text_refine ? 1 : 0) != 0;
   if (args.has("linger-ms")) o.text_linger_us = static_cast<int64_t>(args.num("linger-ms", 0) * 1000);
   if (args.has("refine")) o.refine_frames = static_cast<int>(args.num("refine", o.refine_frames));
   if (args.has("still-refine")) o.still_refine_frames = static_cast<int>(args.num("still-refine", o.still_refine_frames));
@@ -389,10 +388,10 @@ int Eval(const Args& args) {
   auto rest_cause = [&](const Rect& r, uint64_t t) -> uint8_t {
     const auto a = host->AccountOf(r);
     if (a.in_area) return 0;
-    if (a.carried) return 1;
+    if (a.old && !a.owed) return 1;
     if (a.owed) return a.moving && t - std::min(t, a.born_us) < 100'000 ? 2 : 3;
     if (a.worst == session::kPxPoor) return 4;
-    if (a.worst == session::kPxVideo) return a.rough ? 5 : 6;
+    if (a.worst >= session::kPxTaken) return a.rough ? 5 : 6;
     if (a.worst == session::kPxLimit) return 9;
     return a.worst == session::kPxPolished ? 7 : 8;
   };
@@ -784,10 +783,10 @@ int Eval(const Args& args) {
       const double db = cell_error(r, same);
       const auto a = host->AccountOf(r);
       char line[400];
-      std::snprintf(line, sizeof line, "%s %5.1f dB same %3llu | px %d owed %d moving %d stale %d rough %d carried %d area %d retakes %d measured %d "
+      std::snprintf(line, sizeof line, "%s %5.1f dB same %3llu | px %d old %d owed %d moving %d rough %d area %d retakes %d measured %d "
                     "| frame: motion %d video rects %d picture %d B retake rects %d lossless %d",
                     text_cell[static_cast<size_t>(watch_y / kTextCell) * cols + watch_x / kTextCell] ? "text" : "    ", db,
-                    static_cast<unsigned long long>(same), a.worst, a.owed, a.moving, a.stale, a.rough, a.carried, a.in_area, a.retakes,
+                    static_cast<unsigned long long>(same), a.worst, a.old, a.owed, a.moving, a.rough, a.in_area, a.retakes,
                     a.measured, last_trace.mass_motion, last_trace.video_rects, static_cast<int>(last_trace.picture_bytes),
                     last_trace.retake_rects, last_trace.lossless_rects);
       const bool cell_changed = prev_screen.size() == screen.size() && !resend && !cell_equal(prev_screen, screen, r);
@@ -1497,12 +1496,13 @@ int Decisions(const Args& args) {
       // change what it decides.
       o.trace = [&](const session::FrameTrace& f) { traces.push_back(f); };
       // format: raised whenever the lines change, so that a log recorded by
-      // an older rdaccel_clip differs on its first line.
+      // an older rdaccel_clip differs on its first line. (text_refine was an
+      // option up to 3.9; it stays in the line, so that older logs compare.)
       std::fprintf(out,
                    "decisions format=1 size=%dx%d text=%d bitrate=%lld fps=%d perturb=%d split_cells=%d split_hot=%d "
-                   "text_refine=%d text_linger_us=%lld refine_frames=%d still_refine_frames=%d\n",
+                   "text_refine=0 text_linger_us=%lld refine_frames=%d still_refine_frames=%d\n",
                    W, H, text ? 1 : 0, static_cast<long long>(bitrate), fps, perturb ? 1 : 0, o.split_cells,
-                   o.split_hot ? 1 : 0, o.text_refine ? 1 : 0, static_cast<long long>(o.text_linger_us), o.refine_frames,
+                   o.split_hot ? 1 : 0, static_cast<long long>(o.text_linger_us), o.refine_frames,
                    o.still_refine_frames);
       auto enc = std::make_unique<DeterministicEncoder>(codec::EncoderConfig{W, H, fps, bitrate, 24});
       encoder = enc.get();

@@ -132,11 +132,13 @@ struct HostOptions {
   //     re-renders, a zoom to full screen, a film) goes through the video
   //     encoder as a whole, as without text mode, and what is text is sent
   //     again exactly once it stops. So does text beyond the lossless
-  //     budget. Tiles wait as the viewer has them (stale) only with a
+  //     budget. Tiles wait with nothing but a plain colour only with a
   //     keyframe on a slow path.
   //   * Video (motion, photos, video areas) is coded as without text mode,
-  //     at the same bitrate, but it is not refined or polished afterwards
-  //     (text_refine): what is not text gets the one picture.
+  //     at the same bitrate, but it is not refined or polished afterwards:
+  //     what is not text gets the one picture, unless that came out poor
+  //     (text_video_min_db). On a real desktop refinement and polish were 59%
+  //     of the traffic while typing and 61% of an idle screen's.
   // See SetTextMode() to switch while streaming.
   bool text_mode = false;
   int text_colors = 16;
@@ -158,13 +160,6 @@ struct HostOptions {
   // label that shimmers), or is owed for a few, only those are sent, where
   // the viewer has the rest for good. Off: the whole tile, as up to 3.6.5.
   bool missing_cells = true;
-  // Text mode's first aim is little traffic with sharp text; what is not
-  // text does not have to look as in the normal mode. So what the encoder
-  // codes in text mode is not refined (refine_frames) or polished
-  // (still_refine_frames): on a real desktop those pictures were 59% of the
-  // traffic while typing and 61% of an idle screen's. true = as in the
-  // normal mode.
-  bool text_refine = false;
   // Text mode closes a video area this long after it stopped changing as an
   // area (without text mode: region_params.linger_us, 250 ms): after a
   // full-screen transition, or when a film is paused, the text in the area
@@ -315,10 +310,10 @@ class HostSession {
   // on a frame), what is held back because it keeps changing (it may have
   // stopped). A source that
   // stops delivering frames while the screen is static (ScreenCaptureKit)
-  // would leave them at video quality, or stale, until the next change (a
+  // would leave them at video quality, or older, until the next change (a
   // paused video stayed at the area's quality); the Host re-submits the last
   // frame instead. Not thread-safe against OnFrame.
-  bool work_pending() const { return WorkOwed() || ledger_.poor_possible(); }
+  bool work_pending() const { return WorkOwed() || ledger_.poor_tiles() > 0; }
   // ... that is due by `now_us` (a capture time, as the frames'): poor video
   // is taken again only once the encoder has rested (kRetakeRestUs), and a
   // frame sent sooner would do nothing for it (counted as a frame, it also
@@ -326,7 +321,7 @@ class HostSession {
   // scroll resuming). For a source's idle loop.
   bool work_pending(uint64_t now_us) const {
     return WorkOwed() ||
-           (ledger_.poor_possible() && now_us - std::min(now_us, last_picture_us_) >= kRetakeRestUs);
+           (ledger_.poor_tiles() > 0 && now_us - std::min(now_us, last_picture_us_) >= kRetakeRestUs);
   }
 
   // How the viewer has `r` as of the last frame: 0 = all of it from the
@@ -343,32 +338,33 @@ class HostSession {
   // that measure whether anything is still coming for what the viewer shows
   // there (rdaccel_clip eval --rest=1). Not thread-safe against OnFrame.
   struct CellAccount {
-    uint8_t worst = kPxVideo;  // the worst pixel of `r` (kPxExact .. kPxVideo)
-    bool owed = false;         // its tile is in the owed queue
-    bool moving = false;       // ... and waits until it has rested (TileState::moving)
-    bool stale = false;        // its tile is stale (TileState::stale)
-    bool rough = false;        // its tile is rough (to be owed once it stands)
-    bool carried = false;      // a dropped picture's part of its tile goes with the next one
+    uint8_t worst = kPxVideo;  // the worst pixel of `r` (kPxExact .. kPxBlank)
+    bool old = false;          // a dropped picture was to bring some of it: the next one does (kPxOld)
+    bool owed = false;         // it waits for a turn of its own (without text mode: its tile does)
+    bool moving = false;       // ... which comes once it has rested (TileState::moving)
+    bool rough = false;        // its tile is rough
     bool in_area = false;      // its tile is part of a video area
     uint8_t retakes = 0;       // how often the cell's video was taken again
     uint8_t measured = 0;      // what it last measured (quarters of a dB, 0 = not measured)
-    uint64_t born_us = 0;      // when the tile's content last changed
+    uint64_t born_us = 0;      // when what it shows last changed (without text mode: its tile)
   };
   CellAccount AccountOf(const Rect& r) const {
     CellAccount a;
     if (ledger_.size() == 0) return a;
     const size_t idx = static_cast<size_t>(r.y / kTileSize) * differ_.cols() + r.x / kTileSize;
     const TileState& t = ledger_[idx];
-    a.worst = ledger_.WorstPixel(r);
-    a.owed = t.owed;
+    const Cell& c = ledger_.cell(r.x, r.y);
+    const bool text = options_.text_mode;
+    a.worst = text ? c.state : ledger_.WorstPixel(r);
+    a.old = c.old;
+    for (const auto& part : ledger_.carried()) a.old |= TileIndex(part) == idx;
+    a.owed = text ? c.state >= kPxCoarse && !t.in_area : t.owed;
     a.moving = t.moving;
-    a.stale = t.stale != 0;
     a.rough = t.quality == kRough;
-    for (const auto& c : carry_video_tiles_) a.carried |= TileIndex(c) == idx;
-    a.in_area = InArea(idx);
-    a.retakes = const_cast<TileLedger&>(ledger_).retakes(r.x, r.y);
-    a.measured = const_cast<TileLedger&>(ledger_).measured(r.x, r.y);
-    a.born_us = t.born_us;
+    a.in_area = t.in_area;
+    a.retakes = c.retakes;
+    a.measured = c.measured;
+    a.born_us = text ? c.since_us : t.born_us;
     return a;
   }
 
@@ -414,19 +410,19 @@ class HostSession {
   void SendFrame(Frame& f);
   void MeasureVideo(Frame& f);
   // PlanRetakes and MeasureVideo, cell by cell.
-  bool PlanRetakesOfTile(Frame& f, size_t idx);
+  bool PlanRetakesOfTile(Frame& f, size_t idx, bool& given_up);
   std::vector<uint8_t> MarkTaken(const Frame& f);
   void JudgeCell(Frame& f, const ImageView& picture, const Rect& cell);
 
   // CodeTiles, for one changed (or owed) tile, by how it can be sent.
   void CodeChange(Frame& f, size_t i);
-  void CodeMovedTile(Frame& f, size_t i, bool was_stale);
+  void CodeMovedTile(Frame& f, size_t i);
   bool LoadFromCache(Frame& f, size_t i);
-  bool CodeFromSlot(Frame& f, size_t i, bool was_stale);
-  std::vector<Rect> MissingCells(const Frame& f, size_t i) const;
+  bool CodeFromSlot(Frame& f, size_t i);
+  void CodeCells(Frame& f, size_t i);
   bool CodeByCells(Frame& f, size_t i, const std::vector<Rect>& parts);
   void CodeWholeTile(Frame& f, size_t i);
-  std::vector<Rect> ChangedCells(const Frame& f, const tile::TileChange& c) const;
+  uint16_t ChangedCells(const Frame& f, const tile::TileChange& c) const;
   // Codes `r` (all or part of tile `c`) losslessly if it has few colours,
   // else through the video encoder (see the definition). CodeRect also keeps
   // the pixels' quality up to date with what `r` is now.
@@ -449,20 +445,12 @@ class HostSession {
   void PolishStillScreen(Frame& f);
 
   // What work_pending reports besides poor video.
-  bool WorkOwed() const {
-    return force_keyframe_ || !carry_video_tiles_.empty() || ledger_.owed_count() > 0 || ledger_.refining() > 0 ||
-           polish_owed_ || coarse_count_ > 0 || rough_waiting_ || !pending_sharpen_.empty() ||
-           !regions_.regions().empty() || steady_.holding();
-  }
+  bool WorkOwed() const { return force_keyframe_ || ledger_.WorkPlanned() || steady_.holding(); }
   void OnReceive(transport::Channel ch, std::span<const uint8_t> bytes);
   size_t TileIndex(const tile::TileChange& c) const { return static_cast<size_t>(c.row) * differ_.cols() + c.col; }
   Rect TileRect(size_t idx) const;
-  // Tile indices covered by `r` (tile aligned).
-  std::vector<size_t> TilesOf(const Rect& r) const;
-  bool InArea(size_t idx) const;
   // A copied rect is as good as the worst tile it was copied from.
   uint8_t QualityUnder(const Rect& r) const;
-  bool MovedInTainted(const Frame& f, const Rect& tile_rect, uint8_t stale = 0xff) const;
   // Encodes the video areas that need it into `out`; false = a region
   // encoder failed (the areas are then given back to the normal path, see
   // RestRegions).
@@ -511,15 +499,6 @@ class HostSession {
   bool hands_on_ = false;
   // The viewer's tile cache (session/slot_book.h).
   SlotBook slots_;
-  // Video tiles of a picture the encoder dropped, listed with the next one.
-  std::vector<tile::TileChange> carry_video_tiles_;
-  bool polish_owed_ = false;  // some tile is waiting for, or in, its polish
-  // Text mode: some tile was left rough without refinement to follow (it
-  // kept changing and went to the encoder whole) and will be owed once it
-  // has stood still for kRefreshDelay frames. Until then frames must keep
-  // coming, or it stays as it is until the screen changes again.
-  bool rough_waiting_ = false;
-  size_t coarse_count_ = 0;  // tiles showing the quick pass (TileState::coarse)
 
   // Text mode: many tiles that change frame after frame are motion (a
   // scroll that re-renders its text, a window zooming to full screen, a
@@ -537,8 +516,9 @@ class HostSession {
   // at most for 99% of them; as video, 5 to 6 and 16 to 24.
   static constexpr int kTextSmooth = 3;
   // The rects of one tile the viewer takes from a picture, at most (see
-  // CoarsenVideoParts).
+  // CoarsenVideoParts). Text mode: as many runs as a tile's cells can make.
   static constexpr size_t kMaxPartsPerTile = 4;
+  static constexpr size_t kMaxCellRuns = 8;
 
   // Text may use all of the bitrate: the allowance is on video, and what
   // the path cannot take is held back by the rate control's queue limit.
@@ -547,10 +527,8 @@ class HostSession {
   // With a screenful owed (more than kTextCoarseBacklog tiles: the first
   // picture, a new window, a page that scrolled in), tiles the viewer has
   // nothing useful for first go out at kTextCoarseColors: a third of the
-  // bytes again, so a page is readable in a third of the time. Such a tile
-  // counts as rough (TileState::coarse remembers that it had its quick
-  // pass) and is sent again at text_colors once the rest is done and the
-  // screen is nearly still.
+  // bytes again, so a page is readable in a third of the time. What had its
+  // quick pass says so (kPxCoarse) and has another turn, at text_colors.
   // Only when the backlog would take longer than kTextCoarseBacklogSeconds
   // at the current bitrate: on a path that takes the screen in a moment the
   // quick pass would only add its bytes to the bill.
@@ -584,7 +562,6 @@ class HostSession {
   static constexpr uint64_t kRegionsRestUs = 5'000'000;
   uint64_t regions_rest_until_us_ = 0;
   bool regions_failing_ = false;  // ... and none has made a picture since (logged once)
-  std::vector<size_t> pending_sharpen_;  // tiles of closed areas, for the next frame
   double lossless_bytes_per_tile_ = 1500;  // running estimate, for the owed tiles' budget
   uint64_t progressive_last_us_ = 0;       // capture time of the last frame that sent owed tiles
   // Lossless budget (see FillLosslessBucket). New content deflates to about

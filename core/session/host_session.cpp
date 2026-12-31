@@ -116,6 +116,53 @@ bool Overlap(const Rect& a, const Rect& b) {
   return a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom();
 }
 
+// The rect around all of `rects`.
+Rect Around(const std::vector<Rect>& rects) {
+  int32_t x0 = rects[0].x, y0 = rects[0].y, x1 = rects[0].right(), y1 = rects[0].bottom();
+  for (const Rect& r : rects) {
+    x0 = std::min(x0, r.x);
+    y0 = std::min(y0, r.y);
+    x1 = std::max(x1, r.right());
+    y1 = std::max(y1, r.bottom());
+  }
+  return {x0, y0, x1 - x0, y1 - y0};
+}
+
+// The 16 x 16 cells of `tile` that `wanted` picks, as runs joined along rows
+// and then down: `tile` alone if it picks all of them.
+template <class F>
+std::vector<Rect> CellRuns(const Rect& tile, F&& wanted) {
+  std::vector<Rect> runs;
+  bool all = true;
+  for (int32_t y = tile.y; y < tile.bottom(); y += kCellSize) {
+    const int32_t h = std::min(kCellSize, tile.bottom() - y);
+    bool open = false;
+    for (int32_t x = tile.x; x < tile.right(); x += kCellSize) {
+      const Rect cell{x, y, std::min(kCellSize, tile.right() - x), h};
+      const bool take = wanted(cell);
+      all &= take;
+      if (take && open) {
+        runs.back().w += cell.w;
+      } else if (take) {
+        runs.push_back(cell);
+      }
+      open = take;
+    }
+  }
+  if (all) return {tile};
+  std::vector<Rect> merged;
+  for (const Rect& r : runs) {
+    const auto above = std::find_if(merged.begin(), merged.end(),
+                                    [&](const Rect& m) { return m.x == r.x && m.w == r.w && m.bottom() == r.y; });
+    if (above != merged.end()) {
+      above->h += r.h;
+    } else {
+      merged.push_back(r);
+    }
+  }
+  return merged;
+}
+
 }  // namespace
 
 // What one frame works with on its way through OnFrame's stages.
@@ -145,6 +192,8 @@ struct HostSession::Frame {
   std::vector<tile::TileChange> retakes;  // poor video taken again (PlanRetakes)
   std::vector<size_t> refresh;           // tiles to code again
   std::vector<uint8_t> progressive_now;  // per tile: its turn of the owed queue now
+  std::vector<uint16_t> cells;           // text mode, per tile: the cells that changed (bits as TileLedger::OwedCells)
+  std::vector<uint16_t> due;             // text mode, per tile: the cells whose turn it is
   size_t progressive_sent = 0;
   double owed_budget = 0;  // what the owed tiles of this frame may come to
   double owed_spent = 0;   // ... and what the ones coded so far are counted at
@@ -158,9 +207,7 @@ struct HostSession::Frame {
   std::vector<tile::Move> moves;
   std::vector<bool> moved;                     // per change: covered by moves, fully or partly
   std::vector<std::vector<Rect>> residual;     // per change: the parts the moves leave to code
-  std::vector<uint8_t> unmoved;                // per tile: its moves dropped (text mode)
   std::vector<uint8_t> move_quality;           // per move: the worst tile it copies from
-  std::vector<uint8_t> stale_before;           // text mode, per tile: TileState::stale as the moves find it (empty: none)
   Rect scrolled;                               // text mode: the box a scroll (or a drag) moved in (FindScrolledBox)
   Rect uncovered_rows{};               // of it, the rows an up or down scroll brought into view (FindScrolledBox)
 
@@ -172,12 +219,13 @@ struct HostSession::Frame {
   std::vector<tile::TileChange> video_tiles;     // video coded, whole or in part
   double lossless_budget = 0, lossless_spent = 0, lossless_raw = 0;
   bool over_lossless_budget = false;
+  bool turn = false;                   // coding what is owed on its turn, not what changed
   bool last_coarse = false;            // the last rect went out at the quick pass's colours
+  bool last_over = false;              // ... or as video, for want of budget: a palette takes it
   bool revealing = false;              // coding the rows a move uncovered (CodeMovedTile)
   bool uncovered = false;              // coding a tile a scroll uncovered whole (CodeWholeTile)
   std::vector<uint8_t> prev_tile;      // the previous frame's pixels of the tile being coded
   std::vector<size_t> refine_after;    // changes that went to video whole
-  std::vector<uint8_t> recoded;        // per tile, text mode: coded this frame
   size_t put_back = 0;                 // owed tiles left for the next frame
 
   // The picture (AssemblePicture, EncodePicture).
@@ -245,6 +293,7 @@ bool HostSession::OnFrame(const capture::CapturedFrame& captured, std::string* e
   f.t2 = capture::MonotonicMicros();
   SendFrame(f);
   MeasureVideo(f);
+  if (f.text) ledger_.Look();
   if (f.tracing) {
     f.trace.frame_no = frame_no_;
     f.trace.mass_motion = f.mass_motion;
@@ -268,22 +317,26 @@ void HostSession::BeginFrame(Frame& f) {
   if (f.key) differ_.Reset();
   f.changes = differ_.Diff(f.in.bgra, f.key ? std::span<const Rect>() : f.in.dirty);
   f.n_tiles = static_cast<size_t>(differ_.cols()) * differ_.rows();
-  if (f.key) carry_video_tiles_.clear();  // the whole screen goes anyway
-  if (ledger_.size() != f.n_tiles) {
-    carry_video_tiles_.clear();
-    polish_owed_ = false;
-    ledger_.Resize(width_, height_, differ_.cols(), differ_.rows());
-  }
+  if (ledger_.size() != f.n_tiles) ledger_.Resize(width_, height_, differ_.cols(), differ_.rows());
   // A keyframe starts the progressive sequence over.
   f.progressive_key = f.key && options_.progressive && options_.lossless;
   if (f.key) {
     ledger_.StartKeyframe();
-    progressive_active_ = f.progressive_key;
+    // (In text mode what waits is blank and says so, see kPxBlank.)
+    progressive_active_ = f.progressive_key && !(options_.text_mode && options_.lossless);
     sharpen_video_ = false;
     progressive_last_us_ = f.in.capture_time_us;
   }
   ++frame_no_;
   f.text = options_.text_mode && options_.lossless;
+  if (f.text) {
+    f.cells.assign(f.n_tiles, 0);
+    for (const auto& c : f.changes) {
+      const size_t idx = TileIndex(c);
+      f.cells[idx] = f.key ? 0xffff : ChangedCells(f, c);
+      ledger_.Touch(idx, f.cells[idx], f.in.capture_time_us);
+    }
+  }
   // (Video areas as without text mode: a film in its own cropped stream is
   // both smoother and cheaper than in full-screen pictures.)
   f.use_regions = options_.region_encoder_factory && f.in.capture_time_us >= regions_rest_until_us_;
@@ -293,7 +346,6 @@ void HostSession::BeginFrame(Frame& f) {
   if (f.key) {
     regions_.Clear();
     region_enc_.clear();
-    pending_sharpen_.clear();
   }
 }
 
@@ -309,7 +361,7 @@ void HostSession::TrackAreas(Frame& f) {
     if (it == region_enc_.end() || it->second.need_key) f.region_needs_key = true;
     // The viewer must never take these tiles from the full-screen picture,
     // which no longer follows them.
-    for (size_t idx : TilesOf(regions_.regions()[k].rect)) ledger_.SetRefine(idx, 0);
+    for (size_t idx : ledger_.TilesOf(regions_.regions()[k].rect)) ledger_.SetRefine(idx, 0);
   }
   if (f.n_regions > 0) {
     std::erase_if(f.changes, [&](const tile::TileChange& c) {
@@ -361,13 +413,14 @@ void HostSession::FillLosslessBucket(Frame& f) {
 // planned for them, as far as this frame's budget goes.
 void HostSession::PlanOwedWork(Frame& f) {
   const size_t n_tiles = f.n_tiles;
+  const std::vector<size_t> left = ledger_.TakeLeftAreas();
   // Text mode: a screenful is owed, so tiles get their quick pass first.
   f.coarse_now = f.text && ledger_.owed_count() > kTextCoarseBacklog &&
                  static_cast<double>(ledger_.owed_count()) * std::max(lossless_bytes_per_tile_, 64.0) >
                      kTextCoarseBacklogSeconds * static_cast<double>(options_.bitrate_bps) / 8.0 * kTextLosslessShare;
   // Tiles the viewer shows at first-pass video quality (or copies of such)
   // that have been static for a while get sent again properly.
-  if (!f.key && options_.refresh) {
+  if (!f.key && options_.refresh && !f.text) {
     for (size_t i = 0; i < n_tiles && f.refresh.size() < kMaxRefreshPerFrame; ++i) {
       if (ledger_.DueRefresh(i, frame_no_)) f.refresh.push_back(i);
     }
@@ -377,8 +430,9 @@ void HostSession::PlanOwedWork(Frame& f) {
   if (!f.key && (quiet_ || f.text) && options_.lossless) {
     std::vector<uint8_t> listed(n_tiles, 0);
     for (const auto& c : f.changes) listed[TileIndex(c)] = 1;
+    bool again = false;
     for (size_t i = 0; i < n_tiles; ++i) {
-      if (!ledger_.DuePaletteCheck(i, frame_no_) || listed[i] || InArea(i)) continue;
+      if (!ledger_.DuePaletteCheck(i, frame_no_) || listed[i]) continue;
       TileState& t = ledger_[i];
       t.palette_checked = t.born + 1;
       const Rect rect = TileRect(i);
@@ -388,8 +442,15 @@ void HostSession::PlanOwedWork(Frame& f) {
           f.text ? codec::ExtractReducedPalette(f.in.bgra, rect, options_.text_colors, options_.lossless_max_colors,
                                                 4096, p, nullptr, /*faithful=*/true)
                  : codec::ExtractPalette(f.in.bgra, rect, options_.lossless_max_colors, p);
-      if (palette) ledger_.Owe(i);
+      if (!palette) continue;
+      if (f.text) {
+        ledger_.LookAgain(rect);
+        again = true;
+      } else {
+        ledger_.Owe(i);
+      }
     }
+    if (again) ledger_.Look();
   }
   // Progressive keyframe: the next lossless tiles, as many as fit about
   // half of this frame's share of the bitrate.
@@ -400,19 +461,18 @@ void HostSession::PlanOwedWork(Frame& f) {
   // like the rest; one that is not palette content goes as video and is
   // refined by the encoder instead. The user's choice for a slow link:
   // blurry while it moves, sharp once it stops.
-  // (Text mode does not wait for a still screen: nothing there is taken
-  // from the video meanwhile, and a clock or a spinner somewhere must not
-  // keep the rest at its quick pass. A tile that moved waits until it has
-  // itself rested, see TileLedger::DueTurn.)
-  if (!f.key && (quiet_ || f.text) && options_.lossless) {
+  // (Text mode does not wait for a still screen: a clock or a spinner
+  // somewhere must not keep the rest at its quick pass. What is owed there is
+  // read off the pixels, see TileLedger::Look.)
+  if (!f.key && quiet_ && options_.lossless && !f.text) {
     for (size_t i = 0; i < n_tiles; ++i) {
-      if (ledger_.DueOwing(i, frame_no_) && !InArea(i)) ledger_.Owe(i);
+      if (ledger_.DueOwing(i, frame_no_)) ledger_.Owe(i);
     }
   }
   // Tiles the budget sent as video wait for a nearly still screen (they
   // would take from the video otherwise); a progressive keyframe goes on.
-  // In text mode they were not sent as video, so they need not wait: only
-  // the ones that moved do, each until it has rested.
+  // In text mode a tile's cells have their turn as soon as they have rested,
+  // whatever goes on elsewhere, in the same tile too (TileLedger::DueCells).
   if (!f.key && ledger_.owed_count() > 0 && (progressive_active_ || quiet_ || f.text)) {
     std::vector<uint8_t> listed(n_tiles, 0);
     for (const auto& c : f.changes) listed[TileIndex(c)] = 1;
@@ -441,15 +501,26 @@ void HostSession::PlanOwedWork(Frame& f) {
     const bool one = tokens >= per_tile || tokens >= budget || tokens >= 0.999 * bucket_.cap();
     const auto n = static_cast<size_t>(std::clamp(fits, one ? 1.0 : 0.0, static_cast<double>(kMaxProgressivePerFrame)));
     const size_t start = ledger_.cursor;
+    f.due.assign(f.text ? n_tiles : 0, 0);
     for (size_t k = 0; k < n_tiles && f.progressive_sent < n && ledger_.owed_count() > 0; ++k) {
       const size_t idx = (start + k) % n_tiles;
       if (!ledger_[idx].owed || f.progressive_now[idx]) continue;
-      if (listed[idx]) continue;  // changed anyway: coded normally below
-      if (f.text && !ledger_.DueTurn(idx, f.in.capture_time_us)) continue;  // still moving
-      if (InArea(idx)) {
-        // Became video: it will never be lossless.
-        ledger_.Settle(idx);
-        continue;
+      if (f.text) {
+        // (What an area left goes whole, below.)
+        if (std::find(left.begin(), left.end(), idx) != left.end()) continue;
+        // (What moves comes first where the link is full: paid for by turns in
+        // the same tiles, the rows a scroll uncovers went as video, and the
+        // page came to look like a film to the area tracker.)
+        if (moving_ && ledger_[idx].moving && !ledger_.Rested(idx, f.in.capture_time_us)) continue;
+        f.due[idx] = ledger_.DueCells(idx, frame_no_, f.in.capture_time_us);
+        if (f.due[idx] == 0) continue;  // still moving
+      } else {
+        if (listed[idx]) continue;  // changed anyway: coded normally below
+        if (ledger_[idx].in_area) {
+          // Became video: it will never be lossless.
+          ledger_.Settle(idx);
+          continue;
+        }
       }
       f.refresh.push_back(idx);
       f.progressive_now[idx] = 1;
@@ -459,43 +530,30 @@ void HostSession::PlanOwedWork(Frame& f) {
     if (f.progressive_sent > 0) progressive_last_us_ = f.in.capture_time_us;
   }
   // Tiles of areas that just closed get one more, sharp, picture.
-  if (!pending_sharpen_.empty()) {
+  if (!left.empty()) {
     std::vector<uint8_t> listed(n_tiles, 0);
     for (const auto& c : f.changes) listed[TileIndex(c)] = 1;
     for (size_t idx : f.refresh) listed[idx] = 1;
-    for (size_t idx : pending_sharpen_) {
-      if (idx < n_tiles && !listed[idx] && !InArea(idx)) {
-        listed[idx] = 1;
-        f.refresh.push_back(idx);
-      }
+    for (size_t idx : left) {
+      if (listed[idx] || ledger_[idx].in_area) continue;
+      listed[idx] = 1;
+      f.refresh.push_back(idx);
     }
-    pending_sharpen_.clear();
   }
 }
 
 // Tiles at video quality that the still-screen polish has yet to do.
-// (Text mode does not refine or polish, see HostOptions::text_refine: the
-// pictures that brought photos, icons and the wallpaper to the normal
-// mode's quality were half of its traffic while typing.)
+// (Text mode does not refine or polish: the pictures that brought photos,
+// icons and the wallpaper to the normal mode's quality were half of its
+// traffic while typing.)
 void HostSession::PlanPolish(Frame& f) {
-  f.refine_option = f.text && !options_.text_refine ? 0 : options_.refine_frames;
+  f.refine_option = f.text ? 0 : options_.refine_frames;
   f.still_frames = static_cast<uint8_t>(
       options_.still_min_qp > 0 && f.refine_option > 0
           ? std::clamp(options_.still_refine_frames, 0, static_cast<int>(kUnpolished) - 1)
           : 0);
   for (const auto& c : f.changes) ledger_[TileIndex(c)].polish = kUnpolished;
-  polish_owed_ = false;
-  if (f.still_frames > 0 && !f.key) {
-    for (size_t i = 0; i < f.n_tiles && !polish_owed_; ++i) {
-      TileState& t = ledger_[i];
-      if (t.polish == 0) continue;
-      if (t.quality == kExact) {
-        t.polish = 0;
-        continue;
-      }
-      polish_owed_ = !InArea(i);  // areas have encoders of their own
-    }
-  }
+  ledger_.LookForPolish(f.still_frames > 0 && !f.key);
 }
 
 // Poor video (see MeasureVideo) is taken again from the next picture, cell
@@ -504,39 +562,34 @@ void HostSession::PlanPolish(Frame& f) {
 // coded coarsely in a busy picture. Only the poor cells are listed; the text
 // beside them, which the viewer has exactly, is not sent again.
 void HostSession::PlanRetakes(Frame& f) {
-  if (!ledger_.poor_possible()) return;
-  if (!f.text || !mirror_ || !mirror_->in_step()) {
-    ledger_.GiveUpPoor();  // nothing measures the pictures any more
+  if (!f.text || f.key || ledger_.poor_tiles() == 0) return;
+  if (f.changes.size() * 50 > f.n_tiles ||
+      f.in.capture_time_us - std::min(f.in.capture_time_us, last_picture_us_) < kRetakeRestUs) {
     return;
   }
-  if (f.key) return;  // every tile is coded afresh
-  const bool now = f.changes.size() * 50 <= f.n_tiles &&
-                   f.in.capture_time_us - std::min(f.in.capture_time_us, last_picture_us_) >= kRetakeRestUs;
   std::vector<uint8_t> busy(f.n_tiles, 0);  // coded in this frame anyway
   for (const auto& c : f.changes) busy[TileIndex(c)] = 1;
   for (size_t idx : f.refresh) busy[idx] = 1;
-  for (const auto& t : carry_video_tiles_) busy[TileIndex(t)] = 1;
-  bool any = false;
   size_t tiles = 0;
-  for (size_t idx = 0; idx < f.n_tiles; ++idx) {
-    if (!ledger_.HasPoor(TileRect(idx))) continue;
-    any = true;
+  bool given_up = false;
+  for (size_t idx = 0; idx < f.n_tiles && tiles < kMaxRetakeTilesPerFrame; ++idx) {
     const TileState& t = ledger_[idx];
     // (Unchanged for as long as the encoder rested: by time, as the frames
     // that would count it are not sent for it, see work_pending.)
-    if (!now || busy[idx] || t.owed || t.stale != 0 || t.refine > 0 ||
-        f.in.capture_time_us - std::min(f.in.capture_time_us, t.born_us) < kRetakeRestUs || InArea(idx) ||
-        tiles >= kMaxRetakeTilesPerFrame) {
+    if (busy[idx] || t.owed || t.old || t.in_area ||
+        f.in.capture_time_us - std::min(f.in.capture_time_us, t.born_us) < kRetakeRestUs) {
       continue;
     }
-    tiles += PlanRetakesOfTile(f, idx);
+    tiles += PlanRetakesOfTile(f, idx, given_up);
   }
-  if (!any) ledger_.ClearPoorPossible();
+  // (Nothing else tells the ledger, if this frame has nothing to send.)
+  if (given_up) ledger_.Look();
 }
 
 // The runs of poor cells of one tile to take again (at most
-// kMaxRetakeRectsPerTile, the rest next time). False if none.
-bool HostSession::PlanRetakesOfTile(Frame& f, size_t idx) {
+// kMaxRetakeRectsPerTile, the rest next time). False if none. `given_up`: set
+// if a cell is left as it is from now on.
+bool HostSession::PlanRetakesOfTile(Frame& f, size_t idx, bool& given_up) {
   const Rect rect = TileRect(idx);
   std::vector<Rect> runs;
   for (int32_t y = rect.y; y < rect.bottom(); y += kCellSize) {
@@ -544,16 +597,16 @@ bool HostSession::PlanRetakesOfTile(Frame& f, size_t idx) {
     bool open = false;  // the last cell of this row went into runs.back()
     for (int32_t x = rect.x; x < rect.right(); x += kCellSize) {
       const Rect cell{x, y, std::min(kCellSize, rect.right() - x), h};
-      const auto mix = ledger_.MixOf(cell);
-      bool take = false;
-      if (mix.poor && (mix.exact || ledger_.retakes(x, y) >= options_.text_video_retakes)) {
+      const Cell& state = ledger_.cell(x, y);
+      bool take = state.state == kPxPoor;
+      if (take && (state.retakes >= options_.text_video_retakes || ledger_.Has(cell, kPxExact))) {
         // Exact pixels share the cell (a scroll by other than a multiple of
         // 16 brought them): taken from a picture they would blur, and coding
         // the tile again whole delayed the text a scroll had left owed. Left
         // as it is, poor. So is a cell retaken often enough.
         ledger_.Replace(cell, kPxPoor, kPxLimit);
-      } else {
-        take = mix.poor;
+        given_up = true;
+        take = false;
       }
       if (take && open) {
         runs.back().w += cell.w;
@@ -568,7 +621,7 @@ bool HostSession::PlanRetakesOfTile(Frame& f, size_t idx) {
   const auto col = static_cast<int32_t>(idx % differ_.cols());
   const auto row = static_cast<int32_t>(idx / differ_.cols());
   for (const Rect& r : runs) {
-    for (int32_t x = r.x; x < r.right(); x += kCellSize) ++ledger_.retakes(x, r.y);
+    for (int32_t x = r.x; x < r.right(); x += kCellSize) ++ledger_.cell(x, r.y).retakes;
     f.retakes.push_back({col, row, 0, 0, r});
   }
   f.trace.retake_rects += static_cast<int>(runs.size());
@@ -577,7 +630,7 @@ bool HostSession::PlanRetakesOfTile(Frame& f, size_t idx) {
 
 bool HostSession::NothingToDo(const Frame& f) const {
   return f.changes.empty() && !f.key && ledger_.refining() == 0 && f.refresh.empty() && !f.regions_to_send &&
-         !sharpen_video_ && !polish_owed_ && (!f.text || carry_video_tiles_.empty()) && f.retakes.empty();
+         !sharpen_video_ && !ledger_.polish_owed() && ledger_.old_tiles() == 0 && f.retakes.empty();
 }
 
 // Tile cache, part 1: before this frame's updates, keep what the viewer
@@ -599,8 +652,8 @@ void HostSession::StoreLeavingTiles(Frame& f) {
         auto seen = seen_.find(c.prev_hash);
         recurring = seen != seen_.end() && seen->second >= 2;
       }
-      // (Not what the viewer does not have: see TileState::stale.)
-      if ((stable || recurring) && !slots_.index.Find(c.prev_hash) && t.stale == 0) {
+      // (Not what the viewer does not have.)
+      if ((stable || recurring) && !slots_.index.Find(c.prev_hash) && !t.old && !t.blank) {
         if (!stable) --recurring_budget;
         const uint32_t slot = slots_.index.Insert(c.prev_hash);
         // prev_ still holds the previous frame here, i.e. the stored content.
@@ -655,7 +708,7 @@ void HostSession::ClassifyChanges(Frame& f) {
     if (f.text && !f.key && (holding_back ? f.hot[i] : t.born_us != 0 && !ledger_.Rested(idx, f.in.capture_time_us))) {
       again.push_back(idx);
     }
-    t.moving = false;
+    t.moving = t.restless = false;
     t.hot_us = f.hot[i] ? f.in.capture_time_us : 0;
     t.born = frame_no_;
     t.born_us = f.in.capture_time_us;
@@ -680,7 +733,7 @@ void HostSession::DetectMotion(Frame& f) {
   if (!f.key && options_.detect_moves) {
     // An unchanged tile is only made part of a move when the viewer shows
     // what would be copied into it exactly. Copied from tiles at video
-    // quality (or stale ones), a lossless tile was left with a band or an
+    // quality, a lossless tile was left with a band or an
     // edge of slightly different colours, for good: it had not changed, so
     // nothing recorded that it was no longer exact.
     tile::MotionOptions motion;
@@ -688,7 +741,7 @@ void HostSession::DetectMotion(Frame& f) {
       for (int32_t row = src.y / kTileSize; row <= (src.bottom() - 1) / kTileSize; ++row) {
         for (int32_t col = src.x / kTileSize; col <= (src.right() - 1) / kTileSize; ++col) {
           const TileState& t = ledger_[static_cast<size_t>(row) * differ_.cols() + col];
-          if (t.quality != kExact || t.stale != 0) return false;
+          if (t.quality != kExact) return false;
         }
       }
       return true;
@@ -737,80 +790,13 @@ void HostSession::DetectMotion(Frame& f) {
     // does not take video there, and unchanged pixels cost the encoder
     // nothing, while moved ones would make it code the motion.
   }
-  // Text mode: a rect copied out of a tile the viewer does not have would
-  // paint its placeholder (or its old content) over a tile that is fine.
-  // Such copies are not sent; the tiles they would have filled are coded
-  // whole instead (or wait, keeping what they show).
-  if (f.text && !f.moves.empty()) {
-    bool any = false;
-    std::vector<uint8_t> from_stale(f.moves.size(), 0);
-    for (size_t k = 0; k < f.moves.size(); ++k) {
-      const Rect r = f.moves[k].src();
-      for (int32_t row = r.y / kTileSize; row <= (r.bottom() - 1) / kTileSize && !from_stale[k]; ++row) {
-        for (int32_t col = r.x / kTileSize; col <= (r.right() - 1) / kTileSize; ++col) {
-          if (ledger_[static_cast<size_t>(row) * differ_.cols() + col].stale & kStalePlaceholder) {
-            from_stale[k] = 1;
-            break;
-          }
-        }
-      }
-      any |= from_stale[k] != 0;
-    }
-    if (any) {
-      f.unmoved.assign(f.n_tiles, 0);
-      std::vector<tile::Move> kept;
-      for (size_t k = 0; k < f.moves.size(); ++k) {
-        if (!from_stale[k]) {
-          kept.push_back(f.moves[k]);
-          continue;
-        }
-        const Rect& d = f.moves[k].dst;
-        for (int32_t row = d.y / kTileSize; row <= (d.bottom() - 1) / kTileSize; ++row) {
-          for (int32_t col = d.x / kTileSize; col <= (d.right() - 1) / kTileSize; ++col) {
-            f.unmoved[static_cast<size_t>(row) * differ_.cols() + col] = 1;
-          }
-        }
-      }
-      f.moves = std::move(kept);
-    }
-  }
   if (f.text) KeepMovesOutOfAreas(f);
   if (f.text) FindScrolledBox(f);
   // The pixels' quality goes where the pixels go (the moves are final here).
-  ledger_.ApplyMoves(f.moves);
+  ledger_.ApplyMoves(f.moves, f.in.capture_time_us);
   // A video area's picture covers all of its tiles, changed or not.
   for (const auto& reg : regions_.regions()) ledger_.SetPixels(reg.rect, kPxVideo);
   for (const auto& m : f.moves) f.move_quality.push_back(QualityUnder(m.src()));
-  // Which tiles the viewer has older content for, before this frame is coded
-  // (MovedInTainted): what a move copies out of one is then owed as well.
-  if (f.text && !f.moves.empty()) {
-    for (size_t idx = 0; idx < f.n_tiles; ++idx) {
-      if (!ledger_[idx].stale) continue;
-      if (f.stale_before.empty()) f.stale_before.assign(f.n_tiles, 0);
-      f.stale_before[idx] = ledger_[idx].stale;
-    }
-  }
-}
-
-// Whether any of what the moves copy into `tile_rect` comes out of a tile the
-// viewer had older content for (`stale`: for which reasons). Looked up under
-// the very pixels that land there. Up to 3.8 it was asked of the whole move,
-// and a scroll is one move of the page: one tile whose picture the encoder
-// dropped, and all of the page's text went to video in the next frame and
-// stayed smeared until the scroll stopped.
-bool HostSession::MovedInTainted(const Frame& f, const Rect& tile_rect, uint8_t stale) const {
-  if (f.stale_before.empty()) return false;
-  for (const auto& m : f.moves) {
-    if (!Overlap(m.dst, tile_rect)) continue;
-    const int32_t x0 = std::max(m.dst.x, tile_rect.x) - m.dx, x1 = std::min(m.dst.right(), tile_rect.right()) - m.dx;
-    const int32_t y0 = std::max(m.dst.y, tile_rect.y) - m.dy, y1 = std::min(m.dst.bottom(), tile_rect.bottom()) - m.dy;
-    for (int32_t row = y0 / kTileSize; row <= (y1 - 1) / kTileSize; ++row) {
-      for (int32_t col = x0 / kTileSize; col <= (x1 - 1) / kTileSize; ++col) {
-        if (f.stale_before[static_cast<size_t>(row) * differ_.cols() + col] & stale) return true;
-      }
-    }
-  }
-  return false;
 }
 
 // Text mode: nothing is copied out of a video area. What the viewer shows
@@ -934,15 +920,12 @@ void HostSession::CodeTiles(Frame& f) {
   }
   f.n_changed = f.changes.size() - f.refresh.size();
   quiet_ = f.n_changed * 50 <= f.n_tiles;
-  f.recoded.assign(f.text ? f.n_tiles : 0, 0);
   for (size_t i = 0; i < f.changes.size(); ++i) CodeChange(f, i);
-  coarse_count_ = ledger_.coarse_count();
 }
 
 void HostSession::CodeChange(Frame& f, size_t i) {
   const tile::TileChange& c = f.changes[i];
   const size_t idx = TileIndex(c);
-  TileState& t = ledger_[idx];
   // Owed tiles were picked by what a tile costs on average, and a tile of
   // dense text costs several times that: once the ones coded come to the
   // frame's share, the rest keep their turn for the next frame (the first
@@ -955,12 +938,7 @@ void HostSession::CodeChange(Frame& f, size_t i) {
     --f.progressive_sent;
     return;
   }
-  // The viewer does not have the tile as it was (text mode): nothing in
-  // it can be taken as unchanged, so it is coded whole.
-  const bool was_stale = t.stale != 0;
-  if (f.text) f.recoded[idx] = 1;
   if (i < f.n_changed) {
-    t.coarse = false;  // new content
     for (int32_t y = 0; y < c.rect.h; ++y) {
       std::memcpy(f.prev_tile.data() + static_cast<size_t>(y) * kTileSize * 4,
                   prev_.data() + static_cast<size_t>(c.rect.y + y) * width_ * 4 + static_cast<size_t>(c.rect.x) * 4,
@@ -973,37 +951,96 @@ void HostSession::CodeChange(Frame& f, size_t i) {
   ledger_.SetRefine(idx, 0);
   // Coded now (changed, or its owed turn): nothing owed any more.
   if (!f.key) ledger_.Settle(idx);
-  if (i < f.n_changed && !f.moved.empty() && f.moved[i] && !(t.stale & kStalePlaceholder) &&
-      !(!f.unmoved.empty() && f.unmoved[idx])) {
+  f.turn = i >= f.n_changed && f.progressive_now[idx] != 0;
+  if (i < f.n_changed && !f.moved.empty() && f.moved[i]) {
     ledger_.NewContent(c.rect);
-    CodeMovedTile(f, i, was_stale);
+    CodeMovedTile(f, i);
+  } else if (LoadFromCache(f, i) || CodeFromSlot(f, i)) {
+    ledger_.NewContent(c.rect);
+  } else if (f.text) {
+    CodeCells(f, i);
+  } else {
+    CodeWholeTile(f, i);
+  }
+  f.turn = false;
+}
+
+// Text mode: codes the cells of tile i that need it: of a tile that changed
+// the ones that changed, on an owed tile's turn the ones whose turn it is, of
+// a tile a video area left all. A letter typed, a caret, a label that
+// shimmers change one to four of a tile's sixteen cells, and a scroll leaves
+// a row of them owed. (Up to 3.6.5 the tile went out again whole each time:
+// 30% of the traffic of typing, 20% of a minute of daily use, and text beside
+// an icon that moved went to the encoder with it.)
+void HostSession::CodeCells(Frame& f, size_t i) {
+  const tile::TileChange& c = f.changes[i];
+  const size_t idx = TileIndex(c);
+  const bool changed = i < f.n_changed;
+  const uint16_t cells = changed ? f.cells[idx] : f.turn ? f.due[idx] : 0xffff;
+  std::vector<Rect> parts = CellRuns(c.rect, [&](const Rect& r) {
+    return (cells >> ((r.y - c.rect.y) / kCellSize * 4 + (r.x - c.rect.x) / kCellSize) & 1) != 0;
+  });
+  if (parts.empty()) parts = {c.rect};
+  if (changed && InMotion(f, idx)) {
+    // Part of motion: what stands still in it (an input box the page scrolls
+    // behind, a toolbar) is on the viewer as it was, and stays so. Coded
+    // whole, the tile took it to video or to the quick pass's colours in every
+    // frame of the scroll, text the viewer had exactly.
+    // (Whether a tile the scroll uncovered (FindScrolledBox) is worth the
+    // quick pass is judged on all of it: a strip of a photo has few enough
+    // colours where the photo has not.)
+    codec::PaletteTile probe;
+    f.uncovered = Overlap(f.scrolled, c.rect) &&
+                  (parts[0] == c.rect || options_.text_motion_coarse <= 0 ||
+                   codec::ExtractReducedPalette(f.in.bgra, c.rect, options_.text_motion_coarse,
+                                                options_.lossless_max_colors, 4096, probe));
+    // Whether a part of the screen behaves like video is a matter of its
+    // tiles, not of how little of them had to be coded: going by the parts, the
+    // area over a transition to full screen missed a column of tiles, and the
+    // full-screen encoder paid for it in every frame.
+    uint16_t exact = 0;
+    for (int k = 0; k < 16; ++k) {
+      const int32_t x = c.rect.x + k % 4 * kCellSize, y = c.rect.y + k / 4 * kCellSize;
+      if (x >= c.rect.right() || y >= c.rect.bottom() || ledger_.cell(x, y).state == kPxExact) {
+        exact |= static_cast<uint16_t>(1u << k);
+      }
+    }
+    if (f.use_regions && !f.uncovered && static_cast<uint16_t>(cells | exact) != 0xffff &&
+        !codec::ExtractPalette(f.in.bgra, c.rect, 1, probe)) {
+      f.busy[idx] = 1;
+    }
+    for (const Rect& r : parts) {
+      // (A rect of one colour, the quick pass, or video that may be text.)
+      CodeRect(f, c, r, f.hot[i]);
+      ledger_.NewContent(r);
+    }
+    f.uncovered = false;
     return;
   }
-  if (!LoadFromCache(f, i) && !CodeFromSlot(f, i, was_stale)) {
-    if (const auto parts = MissingCells(f, i); parts[0] != c.rect && CodeByCells(f, i, parts)) {
-      for (const Rect& r : parts) ledger_.NewContent(r);
-      return;
-    }
-    if (!CodeByCells(f, i, {{c.rect}})) CodeWholeTile(f, i);
+  // The tile whole where that is most of it (one palette for all), unless some
+  // of the rest changes now or is still to rest. Whole too if some of the rest
+  // of a tile that changed waits for its own turn: it may keep changing, and
+  // sent by cells while it does it costs more (typing with a candidate window
+  // open: 2%).
+  constexpr size_t kMaxParts = 6;
+  int64_t px = 0;
+  for (const Rect& r : parts) px += static_cast<int64_t>(r.w) * r.h;
+  const bool most = parts.size() > kMaxParts || px * 2 > static_cast<int64_t>(c.rect.w) * c.rect.h;
+  const bool rest_waits = (ledger_.OwedCells(idx) & ~cells) != 0;
+  if (!options_.missing_cells || (changed ? most || rest_waits : most && !rest_waits && f.cells[idx] == 0)) {
+    parts = {c.rect};
   }
-  ledger_.NewContent(c.rect);
+  if (!CodeByCells(f, i, parts)) CodeWholeTile(f, i);
+  for (const Rect& r : parts) ledger_.NewContent(r);
 }
 
 // A tile that moves arrives by copies; only the rows the moves leave (and
 // what stayed put) are coded.
-void HostSession::CodeMovedTile(Frame& f, size_t i, bool was_stale) {
+void HostSession::CodeMovedTile(Frame& f, size_t i) {
   const tile::TileChange& c = f.changes[i];
-  const size_t idx = TileIndex(c);
-  TileState& t = ledger_[idx];
+  TileState& t = ledger_[TileIndex(c)];
   ++f.moved_tiles;
   uint8_t q = f.MovedInQuality(c.rect);
-  const bool tainted = was_stale || MovedInTainted(f, c.rect);
-  if (tainted) {
-    // The copies go (see kStalePlaceholder); the tile is owed whole.
-    t.stale |= kStaleText;
-    ledger_.Owe(idx);
-    q = kRough;
-  }
   if (!f.residual[i].empty()) q = std::min(q, t.quality);  // rows that stayed put
   // Only the rows that did not move or stay put are left to code, and of
   // those, what a dragged window just uncovered can come from the cache.
@@ -1017,81 +1054,49 @@ void HostSession::CodeMovedTile(Frame& f, size_t i, bool was_stale) {
   constexpr size_t kMaxResidualParts = 4;
   std::vector<Rect> to_code = f.residual[i];
   double min_share = 0.0;
-  // Text mode: a move from a tile whose picture the encoder dropped copies
-  // what the viewer had before it (rows a scroll uncovered a frame ago, never
-  // shown), and every later move carries it on. Owed, it would wait until
-  // the tile rests, which in a scroll is the end of it; so the whole tile
-  // goes with this picture. (Up to 3.5.2 owed tiles were sent at once and
-  // the next frame repaired it losslessly. 3.6.0 at 500 kbps: the encoder
-  // dropped 860 of a real scroll's 1040 pictures, and rows from earlier
-  // positions on the page were shown while it moved.) In a scroll it is coded
-  // like a tile the scroll uncovers: text at the quick pass's colours, not as
-  // video, which would go up the page with the copies.
-  const bool again = f.text && MovedInTainted(f, c.rect, kStaleVideo);
-  if (again) to_code = {c.rect};
   // (Text mode only: without it the merged rect goes to video more often,
   // and normal mode's picture is not made softer for traffic.)
   if (f.text && f.hot[i] && to_code.size() > kMaxResidualParts) {
-    int32_t x0 = to_code[0].x, y0 = to_code[0].y, x1 = to_code[0].right(), y1 = to_code[0].bottom();
-    for (const Rect& r : to_code) {
-      x0 = std::min(x0, r.x);
-      y0 = std::min(y0, r.y);
-      x1 = std::max(x1, r.right());
-      y1 = std::max(y1, r.bottom());
-    }
-    to_code = {Rect{x0, y0, x1 - x0, y1 - y0}};
+    to_code = {Around(to_code)};
     min_share = 0.5;  // the cache only if it covers most of it (else crumbs again)
   }
+  // Text mode: a keyframe's plain colour that a copy brought along is most of a
+  // tile as a rule: the tile goes whole, once.
+  if (f.text && ledger_.blank_tiles() > 0 && ledger_.Has(c.rect, kPxBlank)) {
+    f.uncovered = Overlap(f.scrolled, c.rect);
+    CodeRect(f, c, c.rect, f.hot[i]);
+    f.uncovered = false;
+    return;
+  }
   f.revealing = true;
-  f.uncovered = again && Overlap(f.scrolled, c.rect);
-  bool coarse = false;
   for (const Rect& r : to_code) {
     for (const Rect& part : PaintFromSlot(f, c, r, min_share, q)) {
-      // (At the quick pass's colours it is lossless but not the tile's own,
-      // and what copies take from it later must be owed as well.)
-      const int how = CodeRect(f, c, part, f.hot[i]);
-      if (how != kCodedLossless || f.last_coarse) q = kRough;
-      coarse |= how == kCodedLossless && f.last_coarse;
+      if (CodeRect(f, c, part, f.hot[i]) != kCodedLossless) q = kRough;
     }
+  }
+  // Text mode: what the copies brought that the viewer never had (the rows of
+  // a picture the encoder dropped) goes with this frame, and nothing else of
+  // the tile. Left as it is, it would wait until the tile rests, which in a
+  // scroll is the end of it, and every later move would carry it on. In a
+  // scroll it is coded like what the scroll uncovers: text at the quick pass's
+  // colours, not as video, which would go up the page with the copies. (Up to 3.5.2 owed tiles were sent at once and the next
+  // frame repaired it losslessly. 3.6.0 at 500 kbps: the encoder dropped 860
+  // of a real scroll's 1040 pictures, and rows from earlier positions on the
+  // page were shown while it moved. Then the tiles such rows landed in went
+  // again whole, up to 3.8 all of the page's: a scroll is one move of the
+  // page, and it was asked of the move.)
+  if (f.text && ledger_.old_tiles() > 0) {
+    std::vector<Rect> never_had = ledger_.Worse(c.rect, kPxOld);
+    if (never_had.size() > kMaxResidualParts) never_had = {Around(never_had)};
+    f.uncovered = Overlap(f.scrolled, c.rect);
+    for (const Rect& r : never_had) CodeRect(f, c, r, f.hot[i]);
+    f.uncovered = false;
   }
   f.revealing = false;
-  f.uncovered = false;
-  if (again) {
-    // All of the tile went with this frame: nothing older is shown in it,
-    // and what the next move takes out of it is as it should be. (If this
-    // picture is dropped as well, EncodePicture marks it again.)
-    t.stale = 0;
-    t.coarse = coarse;
-  }
-  // Text mode: what was copied from video quality may be text that went as
-  // video while it moved; it is owed exactly like the tile it came from
-  // (which is not where it was any more). Whether it was, is looked up
-  // pixel by pixel: a move is as good as the worst tile under its source,
-  // and a scroll is one move of the whole page, so by tiles the page was
-  // owed again after every scroll for one icon in it.
-  // (Also when every tile the copies came from is exact: the tile's own
-  // rows that stayed put need not be. With nothing left to code they were
-  // not looked at, the tile counted as exact, and what it was owed for was
-  // dropped: text that went as video while it moved stayed video for good.)
-  bool owed = f.text && q != kExact;
-  if (f.text && !tainted) {
-    const uint8_t worst = ledger_.WorstPixel(c.rect);
-    if (worst == kPxExact) {
-      q = kExact;
-      owed = false;
-    } else if (worst != kPxVideo) {
-      // Text where it is text, and video that was measured: coding it
-      // again would send the same picture. (Poor video is taken again
-      // where it is now, see PlanRetakes.)
-      q = q == kExact ? kRefined : std::max(q, kRefined);
-      owed = false;
-    } else {
-      q = std::min(q, kRefined);
-      owed = true;
-    }
-  }
+  // (Text mode reads it off the pixels, TileLedger::Look: what was copied from
+  // the quality of motion is owed exactly like what it was copied from, and
+  // nothing else of the page for one icon in it.)
   t.quality = q;
-  if (owed) ledger_.Owe(idx);
 }
 
 // Tile cache, part 2: content the viewer has kept. Like moves, the
@@ -1106,22 +1111,17 @@ bool HostSession::LoadFromCache(Frame& f, size_t i) {
   f.loads.push_back({*slot, c.rect});
   slots_.Restore(*slot, c.rect, c.rect, ledger_);
   t.quality = slots_.quality(*slot);
-  t.stale = 0;
-  // Owed only where some of it is video that is not finished (text that
-  // went as video): a tile that was split comes back with its text exact
-  // and the rest finished, and coding it again would send the same.
-  if (f.text && t.quality != kExact && ledger_.WorstPixel(c.rect) == kPxVideo) ledger_.Owe(idx);
   return true;
 }
 
 // A tile that was static and now changes partly (typing into a line that
 // was stored, a menu closing) may get most of its pixels from the slot; hot
 // tiles (video, animation) are left whole.
-bool HostSession::CodeFromSlot(Frame& f, size_t i, bool was_stale) {
-  if (i >= f.n_changed || f.hot[i] || was_stale) return false;
+bool HostSession::CodeFromSlot(Frame& f, size_t i) {
+  if (i >= f.n_changed || f.hot[i]) return false;
   const tile::TileChange& c = f.changes[i];
-  const size_t idx = TileIndex(c);
-  TileState& t = ledger_[idx];
+  TileState& t = ledger_[TileIndex(c)];
+  if (t.old || t.blank) return false;  // (the viewer does not have the tile as it was)
   // What stays of a rough tile stays rough (it is sent again once the
   // screen is still); calling it exact left it as it was for good.
   uint8_t q = t.quality == kRough ? kRough : kExact;
@@ -1131,104 +1131,26 @@ bool HostSession::CodeFromSlot(Frame& f, size_t i, bool was_stale) {
     if (CodeRect(f, c, part, f.hot[i])) q = kRough;
   }
   t.quality = q;
-  if (f.text && q != kExact) ledger_.Owe(idx);
   return true;
 }
 
-namespace {
-
-// The 16 x 16 cells of `tile` that `wanted` picks, as runs joined along rows
-// and then down: `tile` alone if it picks all of them.
-template <class F>
-std::vector<Rect> CellRuns(const Rect& tile, F&& wanted) {
-  std::vector<Rect> runs;
-  bool all = true;
-  for (int32_t y = tile.y; y < tile.bottom(); y += kCellSize) {
-    const int32_t h = std::min(kCellSize, tile.bottom() - y);
-    bool open = false;
-    for (int32_t x = tile.x; x < tile.right(); x += kCellSize) {
-      const Rect cell{x, y, std::min(kCellSize, tile.right() - x), h};
-      const bool take = wanted(cell);
-      all &= take;
-      if (take && open) {
-        runs.back().w += cell.w;
-      } else if (take) {
-        runs.push_back(cell);
-      }
-      open = take;
-    }
-  }
-  if (all) return {tile};
-  std::vector<Rect> merged;
-  for (const Rect& r : runs) {
-    const auto above = std::find_if(merged.begin(), merged.end(),
-                                    [&](const Rect& m) { return m.x == r.x && m.w == r.w && m.bottom() == r.y; });
-    if (above != merged.end()) {
-      above->h += r.h;
-    } else {
-      merged.push_back(r);
-    }
-  }
-  return merged;
-}
-
-}  // namespace
-
 // The 16 x 16 cells of tile `c` whose pixels differ from the previous frame
-// (f.prev_tile): `c.rect` alone if all of them do.
-std::vector<Rect> HostSession::ChangedCells(const Frame& f, const tile::TileChange& c) const {
-  return CellRuns(c.rect, [&](const Rect& cell) {
-    for (int32_t y = cell.y; y < cell.bottom(); ++y) {
-      if (std::memcmp(f.in.bgra.data + static_cast<size_t>(y) * f.in.bgra.stride + static_cast<size_t>(cell.x) * 4,
-                      f.prev_tile.data() + (static_cast<size_t>(y - c.rect.y) * kTileSize + (cell.x - c.rect.x)) * 4,
-                      static_cast<size_t>(cell.w) * 4) != 0) {
-        return true;
+// (bits as TileLedger::OwedCells).
+uint16_t HostSession::ChangedCells(const Frame& f, const tile::TileChange& c) const {
+  uint16_t cells = 0;
+  for (int k = 0; k < 16; ++k) {
+    const int32_t x = c.rect.x + k % 4 * kCellSize, y0 = c.rect.y + k / 4 * kCellSize;
+    if (x >= c.rect.right() || y0 >= c.rect.bottom()) continue;
+    const size_t bytes = static_cast<size_t>(std::min(kCellSize, c.rect.right() - x)) * 4;
+    for (int32_t y = y0; y < std::min(y0 + kCellSize, c.rect.bottom()); ++y) {
+      if (std::memcmp(f.in.bgra.data + static_cast<size_t>(y) * f.in.bgra.stride + static_cast<size_t>(x) * 4,
+                      prev_.data() + (static_cast<size_t>(y) * width_ + x) * 4, bytes) != 0) {
+        cells |= static_cast<uint16_t>(1u << k);
+        break;
       }
     }
-    return false;
-  });
-}
-
-// Text mode: the cells of tile i that the viewer lacks, where it has the rest
-// for good: of a tile that changed the ones that changed, of an owed one the
-// ones at the quality of motion. A letter typed, a caret, a label that
-// shimmers change one to four of a tile's sixteen cells, and a scroll leaves
-// a row of them owed. (Up to 3.6.5 the tile went out again whole each time:
-// 30% of the traffic of typing, 20% of a minute of daily use, and text beside
-// an icon that moved went to the encoder with it.) The whole tile where that
-// is most of it, or where the viewer does not have the rest.
-std::vector<Rect> HostSession::MissingCells(const Frame& f, size_t i) const {
-  const tile::TileChange& c = f.changes[i];
-  const size_t idx = TileIndex(c);
-  const std::vector<Rect> all{c.rect};
-  if (!f.text || f.key || f.coarse_now || options_.split_cells <= 0 || !options_.missing_cells || f.refine_option != 0 ||
-      ledger_[idx].stale != 0) {
-    return all;
   }
-  std::vector<Rect> parts;
-  if (i < f.n_changed) {
-    if (InMotion(f, idx)) return all;
-    parts = ChangedCells(f, c);
-    int64_t unfinished = 0;
-    for (int32_t y = c.rect.y; y < c.rect.bottom(); ++y) {
-      const uint8_t* q = ledger_.PixelRow(y) + c.rect.x;
-      unfinished += std::count(q, q + c.rect.w, kPxVideo);
-    }
-    for (const Rect& r : parts) {
-      for (int32_t y = r.y; y < r.bottom() && unfinished > 0; ++y) {
-        const uint8_t* q = ledger_.PixelRow(y) + r.x;
-        unfinished -= std::count(q, q + r.w, kPxVideo);
-      }
-    }
-    if (unfinished > 0) return all;
-  } else {
-    parts = CellRuns(c.rect, [&](const Rect& cell) { return ledger_.WorstPixel(cell) == kPxVideo; });
-  }
-  constexpr size_t kMaxParts = 6;
-  int64_t px = 0;
-  for (const Rect& r : parts) px += static_cast<int64_t>(r.w) * r.h;
-  if (parts.empty() || parts.size() > kMaxParts || px * 2 > static_cast<int64_t>(c.rect.w) * c.rect.h) return all;
-  return parts;
+  return cells;
 }
 
 // Text mode (HostOptions::split_cells): codes `parts` of tile i (its cells
@@ -1243,10 +1165,7 @@ std::vector<Rect> HostSession::MissingCells(const Frame& f, size_t i) const {
 bool HostSession::CodeByCells(Frame& f, size_t i, const std::vector<Rect>& parts) {
   const tile::TileChange& c = f.changes[i];
   const bool whole = parts[0] == c.rect;
-  if (options_.split_cells <= 0 || !f.text ||
-      (whole && i < f.n_changed && (InMotion(f, TileIndex(c)) || (f.hot[i] && !options_.split_hot)))) {
-    return false;
-  }
+  if (options_.split_cells <= 0 || (whole && i < f.n_changed && f.hot[i] && !options_.split_hot)) return false;
   codec::PaletteTile probe;
   auto reduces = [&](const Rect& r, int smooth_levels) {
     return codec::ExtractReducedPalette(f.in.bgra, r, options_.text_colors, options_.lossless_max_colors, 4096, probe,
@@ -1326,117 +1245,56 @@ bool HostSession::CodeByCells(Frame& f, size_t i, const std::vector<Rect>& parts
   }
   // (Of a tile in parts each run is a rect of its own: what lies between them
   // stands, and is not in this frame.)
-  if (video.size() > kMaxPartsPerTile) return false;
-  const size_t idx = TileIndex(c);
-  TileState& t = ledger_[idx];
   for (const Rect& r : video) {
     picture_.Copy(f.in.bgra, r);
     tile::TileChange part = c;
     part.rect = r;
     f.video_tiles.push_back(part);
-    // What is not text gets no more than this picture: finished (the
-    // lossless runs below are set exact again).
-    ledger_.SetPixels(r, kPxPolished);
+    // What is not text gets no more than this picture, as far as it comes out
+    // well (the lossless runs below are set exact again).
+    ledger_.SetPixels(r, kPxTaken);
   }
   // A run goes out as one rect where its cells share a palette; where they
   // do not (each fits one, the run does not), cell by cell. What then still
-  // goes to the encoder is over the lossless budget: text as video for
-  // now, owed, and the tile not finished.
-  bool deferred = false;
+  // goes to the encoder is over the lossless budget: text as video for now.
   for (const Run& run : exact) {
     const Rect& r = run.rect;
     if ((r.w <= kCellSize && r.h <= kCellSize) || reduces(r, run.smooth)) {
-      deferred |= CodeRect(f, c, r, false, run.smooth) != kCodedLossless;
+      CodeRect(f, c, r, false, run.smooth);
       continue;
     }
     for (int32_t x = r.x; x < r.right(); x += kCellSize) {
-      deferred |= CodeRect(f, c, Rect{x, r.y, std::min(kCellSize, r.right() - x), r.h}, false, run.smooth) != kCodedLossless;
+      CodeRect(f, c, Rect{x, r.y, std::min(kCellSize, r.right() - x), r.h}, false, run.smooth);
     }
   }
-  if (whole) {
-    t.quality = deferred ? kRough : video.empty() ? kExact : kRefined;
-    if (!deferred) t.stale = 0;
-  } else {
-    // By the pixels it holds now: what was coded, and what stood.
-    const uint8_t worst = ledger_.WorstPixel(c.rect);
-    t.quality = worst == kPxExact ? kExact : worst == kPxVideo ? kRough : kRefined;
-  }
-  t.coarse = false;
   return true;
 }
 
 void HostSession::CodeWholeTile(Frame& f, size_t i) {
   const tile::TileChange& c = f.changes[i];
   TileState& t = ledger_[TileIndex(c)];
-  // Text mode: a tile a scroll uncovered whole (FindScrolledBox).
-  const bool uncovered = f.text && i < f.n_changed && Overlap(f.scrolled, c.rect);
-  // Text mode: of a tile that changes as part of motion, only the cells that
-  // changed are coded. What stands still in it (an input box the page
-  // scrolls behind, a toolbar) is on the viewer as it was, and stays so:
-  // coded whole, the tile took it to video or to the quick pass's colours in
-  // every frame of the scroll, text the viewer had exactly, and it was exact
-  // again only once the whole tile had rested (8 to 10 s into a real fast
-  // scroll). Not where the viewer does not have the tile as it was (stale),
-  // nor with refinement, which takes whole tiles from the pictures after.
-  if (f.text && i < f.n_changed && t.stale == 0 && f.refine_option == 0 && InMotion(f, TileIndex(c))) {
-    const std::vector<Rect> parts = ChangedCells(f, c);
-    // (Only where the viewer has all that stood exactly: the account of
-    // anything else in a moving tile is not kept by cells.)
-    int64_t changed_px = 0, exact_px = 0;
-    for (const Rect& r : parts) changed_px += static_cast<int64_t>(r.w) * r.h;
-    for (int32_t y = c.rect.y; y < c.rect.bottom(); ++y) {
-      const uint8_t* q = ledger_.PixelRow(y);
-      for (int32_t x = c.rect.x; x < c.rect.right(); ++x) exact_px += q[x] == kPxExact;
-    }
-    bool stood_exact = true;
-    for (const Rect& r : parts) {
-      for (int32_t y = r.y; y < r.bottom(); ++y) {
-        const uint8_t* q = ledger_.PixelRow(y);
-        for (int32_t x = r.x; x < r.right(); ++x) exact_px -= q[x] == kPxExact;
-      }
-    }
-    stood_exact = exact_px == static_cast<int64_t>(c.rect.w) * c.rect.h - changed_px;
-    if (!(parts.size() == 1 && parts[0] == c.rect) && stood_exact) {
-      bool coarse = false;
-      f.uncovered = uncovered;
-      for (const Rect& r : parts) {
-        // (In motion: a rect of one colour, the quick pass, or video and owed.)
-        const int how = CodeRect(f, c, r, f.hot[i]);
-        coarse |= how == kCodedLossless && f.last_coarse;
-      }
-      f.uncovered = false;
-      // By the pixels it holds now: what was coded, and what stood.
-      t.quality = ledger_.WorstPixel(c.rect) == kPxExact ? kExact : kRough;
-      t.coarse = coarse;
-      if (ledger_.WorstPixel(c.rect) == kPxVideo) ledger_.Owe(TileIndex(c));
-      return;
-    }
-  }
-  f.uncovered = uncovered;
-  const int how = CodeRect(f, c, c.rect, i < f.n_changed && f.hot[i]);
-  f.uncovered = false;
-  if (how == kDeferred) {
-    t.quality = kRough;
-  } else if (how == kCodedVideo) {
+  const bool hot = i < f.n_changed && f.hot[i];
+  const int how = CodeRect(f, c, c.rect, hot);
+  t.quality = how == kCodedLossless ? kExact : kRough;
+  if (how != kCodedVideo) return;
+  if (!f.text) {
     f.refine_after.push_back(i);
-    t.quality = kRough;
-    // (A text mode keyframe's placeholder is in the picture, not the tile.)
-    t.stale = f.text && f.key && t.owed ? kStaleText : 0;
+  } else if (f.last_over) {
+    // Text for which the budget was spent: exactly on its turn.
+  } else if (f.key || hot) {
+    // Not looked at by cells (typing beside an icon or a shadow), or part of a
+    // keyframe, where text goes first: again once it has stood still.
+    t.restless = true;
   } else {
-    // (A quick pass leaves it rough: it is sent again once the screen is
-    // still, like a tile left at video quality.)
-    t.quality = f.last_coarse ? kRough : kExact;
-    t.coarse = f.last_coarse;
-    t.stale = 0;
-    // (An uncovered tile's quick pass was not a turn of the owed queue:
-    // owed, like the rows a move uncovers, for when the tile has rested.)
-    if (uncovered && f.last_coarse) ledger_.Owe(TileIndex(c));
+    // Looked at, and no cell of it was text (CodeByCells): all the video it
+    // gets, as far as it comes out well.
+    ledger_.SetPixels(c.rect, kPxTaken);
   }
 }
 
 // Codes `r` (all or part of tile `c`) losslessly if it has few colours,
 // else through the video encoder. Returns kCodedLossless, kCodedVideo, or
-// (text mode) kDeferred: nothing was sent, the tile is stale and owed.
+// (text mode) kDeferred: nothing was sent, the viewer shows a plain colour.
 int HostSession::CodeRectAs(Frame& f, const tile::TileChange& c, const Rect& r, bool is_hot, int smooth_levels) {
   const size_t idx = TileIndex(c);
   // Lossless pays off on content that stays, or on a thin sliver; content
@@ -1461,8 +1319,8 @@ int HostSession::CodeRectAs(Frame& f, const tile::TileChange& c, const Rect& r, 
   // and the tiles of a scroll that copies brought were exempt, and went out
   // losslessly within the bucket, which holds the whole bitrate.)
   bool palette = false;
-  f.last_coarse = false;
-  const bool in_motion = InMotion(f, idx);
+  f.last_coarse = f.last_over = false;
+  const bool in_motion = !f.turn && InMotion(f, idx);
   if (in_motion) {
     palette = codec::ExtractPalette(f.in.bgra, r, 1, t);
     // (What a move uncovers: rows and crumbs of a tile that moved, or a
@@ -1478,15 +1336,10 @@ int HostSession::CodeRectAs(Frame& f, const tile::TileChange& c, const Rect& r, 
       palette = codec::ExtractReducedPalette(f.in.bgra, r, options_.text_motion_coarse, options_.lossless_max_colors, 4096, t,
                                              &f.last_coarse);
     }
-    if (!palette) {
-      ledger_.Owe(idx);
-      ++f.trace.video_motion;
-    }
+    if (!palette) ++f.trace.video_motion;
   } else if (f.text) {
-    // The quick pass: a whole tile on its turn, which the viewer has
-    // nothing useful for (stale, or a keyframe's), once.
-    if (f.coarse_now && f.progressive_now[idx] && !ledger_[idx].coarse &&
-        (progressive_active_ || (ledger_[idx].stale & kStaleText))) {
+    // The quick pass: where the viewer has nothing but a plain colour.
+    if (f.coarse_now && f.turn && ledger_.Has(r, kPxBlank)) {
       palette = codec::ExtractReducedPalette(f.in.bgra, r, kTextCoarseColors, options_.lossless_max_colors, 4096, t,
                                              &f.last_coarse);
     }
@@ -1524,7 +1377,7 @@ int HostSession::CodeRectAs(Frame& f, const tile::TileChange& c, const Rect& r, 
       ++f.trace.video_keyframe_first;
       return to_video();
     }
-    const bool progressive_turn = f.progressive_now[idx] != 0;
+    const bool progressive_turn = f.turn;
     const size_t n = t.colors.size();
     const int bits = n <= 1 ? 0 : n <= 2 ? 1 : n <= 4 ? 2 : n <= 16 ? 4 : 8;
     // Plus the rect and the palette size (a plain sliver costs that alone).
@@ -1536,7 +1389,7 @@ int HostSession::CodeRectAs(Frame& f, const tile::TileChange& c, const Rect& r, 
     const bool over = f.text ? f.lossless_budget <= 0 || (f.lossless_spent > 0 && f.lossless_spent + cost > f.lossless_budget)
                              : f.lossless_spent + cost > f.lossless_budget;
     if ((!f.key || f.text) && !progressive_turn && n > 1 && options_.bitrate_bps > 0 && over) {
-      f.over_lossless_budget = true;
+      f.over_lossless_budget = f.last_over = true;
       // Owed: sent losslessly once it stops changing, within the bucket
       // (the same queue as a progressive keyframe's tiles). Without this
       // the tile stayed at video quality (refresh is off by default).
@@ -1552,7 +1405,6 @@ int HostSession::CodeRectAs(Frame& f, const tile::TileChange& c, const Rect& r, 
       // among tiles that are new looks worse than one that is soft for a
       // moment.
       if (f.text && f.key) {
-        ledger_[idx].stale |= kStaleText | kStalePlaceholder;
         picture_.Fill(r, t.colors[0]);
         return kDeferred;
       }
@@ -1594,8 +1446,7 @@ bool HostSession::InMotion(const Frame& f, size_t idx) const {
 
 int HostSession::CodeRect(Frame& f, const tile::TileChange& c, const Rect& r, bool is_hot, int smooth_levels) {
   const int how = CodeRectAs(f, c, r, is_hot, smooth_levels);
-  // (The quick pass's colours are not the tile's own: it is sent again.)
-  const uint8_t px = how == kCodedLossless && !f.last_coarse ? kPxExact : kPxVideo;
+  const uint8_t px = how == kCodedVideo ? kPxVideo : how == kDeferred ? kPxBlank : f.last_coarse ? kPxCoarse : kPxExact;
   ledger_.SetPixels(r, px);
   if (how == kCodedLossless) f.lossless_px.push_back(px);
   return how;
@@ -1681,10 +1532,6 @@ void HostSession::AssemblePicture(Frame& f) {
   FinishVideoTiles(f);
   SharpenAfterProgressive(f);
   PolishStillScreen(f);
-  // What the viewer takes from the picture is video from now on, except
-  // where a lossless rect of this frame is painted over it.
-  for (const auto& t : f.region_tiles) ledger_.TakenFromVideo(t.rect);
-  for (size_t i = 0; i < f.lossless_tiles.size(); ++i) ledger_.SetPixels(f.lossless_tiles[i].rect, f.lossless_px[i]);
   if (!f.key) picture_.SurroundTaken(f.in.bgra, f.region_tiles, regions_, differ_.cols(), differ_.rows());
   if (f.text) picture_.KeepScreenNextToVideo(f.in.bgra, f.region_tiles, f.lossless_tiles);
 }
@@ -1692,15 +1539,24 @@ void HostSession::AssemblePicture(Frame& f) {
 // The viewer takes this frame's video tiles, and those of a picture the
 // encoder dropped.
 void HostSession::ListCarriedTiles(Frame& f) {
-  // Text mode: a tile coded again is no longer taken from a picture that
-  // was held back (if it is video again, it is listed anew). Listing it
-  // with a later picture would paint that picture's flattened tile over
-  // text the viewer has received since.
-  if (f.text && !carry_video_tiles_.empty()) {
-    std::erase_if(carry_video_tiles_, [&](const tile::TileChange& t) { return f.recoded[TileIndex(t)] != 0; });
-  }
   f.region_tiles = f.video_tiles;
-  if (carry_video_tiles_.empty()) return;
+  // Text mode: exactly the pixels it left older content in, wherever they have
+  // gone since, with what the screen shows there now. What was coded again
+  // meanwhile is not among them. (Up to 3.9 the tile was sent again with its
+  // text, which had gone out losslessly with the frame of the dropped picture.)
+  if (f.text && ledger_.old_tiles() > 0) {
+    for (size_t idx = 0; idx < f.n_tiles; ++idx) {
+      if (!ledger_[idx].old) continue;
+      const auto col = static_cast<int32_t>(idx % differ_.cols());
+      const auto row = static_cast<int32_t>(idx / differ_.cols());
+      for (const Rect& r : ledger_.Worse(TileRect(idx), kPxOld)) {
+        picture_.Copy(f.in.bgra, r);
+        f.region_tiles.push_back({col, row, 0, 0, r});
+      }
+    }
+  }
+  const std::vector<tile::TileChange> carried = ledger_.TakeCarried();
+  if (carried.empty()) return;
   // Every part of a dropped picture is listed again (a tile may have had
   // several, and this frame may code another part of it), once, unless
   // this frame lists its tile whole anyway.
@@ -1710,11 +1566,10 @@ void HostSession::ListCarriedTiles(Frame& f) {
     listed.insert({t.rect.x, t.rect.y, t.rect.w, t.rect.h});
     if (t.rect.w == kTileSize && t.rect.h == kTileSize) whole[TileIndex(t)] = 1;
   }
-  for (const auto& t : carry_video_tiles_) {
+  for (const auto& t : carried) {
     if (whole[TileIndex(t)]) continue;
     if (listed.insert({t.rect.x, t.rect.y, t.rect.w, t.rect.h}).second) f.region_tiles.push_back(t);
   }
-  carry_video_tiles_.clear();
 }
 
 // A tile left in many video parts (the strips and rows a scroll leaves
@@ -1736,9 +1591,10 @@ void HostSession::CoarsenVideoParts(Frame& f) {
       b = {x0, y0, x1 - x0, y1 - y0};
     }
   }
+  const size_t most = f.text ? kMaxCellRuns : kMaxPartsPerTile;
   bool coarsened = false;
   for (auto& [idx, pb] : per_tile) {
-    if (pb.first > kMaxPartsPerTile) {
+    if (pb.first > most) {
       coarsened = true;
       break;
     }
@@ -1750,7 +1606,7 @@ void HostSession::CoarsenVideoParts(Frame& f) {
   for (const auto& t : f.region_tiles) {
     const size_t idx = TileIndex(t);
     const auto& pb = per_tile[idx];
-    if (pb.first <= kMaxPartsPerTile) {
+    if (pb.first <= most) {
       kept.push_back(t);
       continue;
     }
@@ -1784,29 +1640,15 @@ void HostSession::ContinueRefinement(Frame& f) {
   }
 }
 
-// Tiles that went to video whole start their refinement; with none planned,
-// what they got is all the video they get.
+// Without text mode (see CodeWholeTile): tiles that went to video whole start
+// their refinement; with none planned, what they got is all the video they get.
 void HostSession::FinishVideoTiles(Frame& f) {
   for (size_t i : f.refine_after) {
     const size_t idx = TileIndex(f.changes[i]);
     ledger_.SetRefine(idx, f.refine_frames);
     if (f.refine_frames != 0) continue;
-    TileState& t = ledger_[idx];
-    if (f.text && ((i < f.n_changed && f.hot[i]) || t.owed)) {
-      // Text mode without refinement: a tile that keeps changing was not
-      // looked at by cells. It stays rough, so it is owed once it stops and
-      // its text is split out then (typing beside an icon or a shadow). So
-      // does one that is owed already: it may be text that went as video
-      // (in motion, over the budget), and must not count as finished when
-      // it comes back from the tile cache before its turn.
-      continue;
-    }
     // With no refinement planned, a refresh would not do better either.
-    t.quality = kRefined;
-    // ... and in text mode this is all the video it gets: finished, so that
-    // a scroll does not owe it again (see kPxPolished). Not where it is
-    // owed: that may be text that went as video.
-    if (f.text) ledger_.SetPixels(f.changes[i].rect, kPxPolished);
+    ledger_[idx].quality = kRefined;
   }
 }
 
@@ -1815,14 +1657,11 @@ void HostSession::FinishVideoTiles(Frame& f) {
 // spends its bits on what is left (photos, gradients), which the first
 // picture had to share with all the text. Only tiles where the encoder's
 // input still matches the screen (not moved ones) are taken from it.
-// Text mode codes no intra picture here: its picture only starts the
-// refinement (text_refine), and without refinement there is none. It took
-// tiles whole from a P picture, which leaves what did not change as it
-// was, and counted them refined: text beside a photo went back to video
-// quality and was never coded by cells again. What the first picture left
-// poor is measured and taken again instead (PlanRetakes).
+// Text mode has none (progressive_active_): it took tiles whole, and text
+// beside a photo went back to video quality. What the first picture left poor
+// is measured and taken again instead (PlanRetakes).
 void HostSession::SharpenAfterProgressive(Frame& f) {
-  f.sharpen = sharpen_video_ && !f.key && (!f.text || f.refine_frames > 0);
+  f.sharpen = sharpen_video_ && !f.key && !f.text;
   sharpen_video_ = false;
   if (!f.sharpen) return;
   // Flatten the text the progressive tiles left in the encoder's input
@@ -1841,7 +1680,7 @@ void HostSession::SharpenAfterProgressive(Frame& f) {
   for (int32_t row = 0; row < differ_.rows(); ++row) {
     for (int32_t col = 0; col < differ_.cols(); ++col) {
       const size_t idx = static_cast<size_t>(row) * differ_.cols() + col;
-      if (listed[idx] || ledger_[idx].quality == kExact || regions_.RegionOf(col, row) >= 0) continue;
+      if (listed[idx] || ledger_[idx].quality == kExact || ledger_[idx].in_area) continue;
       const Rect rect = TileRect(idx);
       if (!picture_.Matches(prev_, rect)) continue;
       f.region_tiles.push_back({col, row, 0, 0, rect});
@@ -1856,7 +1695,7 @@ void HostSession::SharpenAfterProgressive(Frame& f) {
 // with the lower QP floor (HostOptions::still_refine_frames).
 void HostSession::PolishStillScreen(Frame& f) {
   f.still = f.still_frames > 0 && quiet_ && !f.key && !f.sharpen;
-  if (!f.still || !polish_owed_) return;
+  if (!f.still || !ledger_.polish_owed()) return;
   std::vector<uint8_t> listed(f.n_tiles, 0);
   for (const auto& t : f.region_tiles) listed[TileIndex(t)] = 1;
   for (int32_t row = 0; row < differ_.rows(); ++row) {
@@ -1870,7 +1709,7 @@ void HostSession::PolishStillScreen(Frame& f) {
       }
       // Not yet: still in its ordinary refinement, about to be sent
       // losslessly, or part of a video area.
-      if (listed[idx] || t.refine > 0 || t.owed || regions_.RegionOf(col, row) >= 0) continue;
+      if (listed[idx] || t.refine > 0 || t.owed || t.in_area) continue;
       const Rect rect = TileRect(idx);
       if (t.polish == kUnpolished) {
         if (frame_no_ - t.born < kRefreshDelay) continue;  // may still be changing
@@ -1898,49 +1737,34 @@ void HostSession::PolishStillScreen(Frame& f) {
 bool HostSession::EncodePicture(Frame& f, std::string* error, bool* done) {
   if (!f.key && f.region_tiles.empty()) return true;
   encoder_->SetMinQp(f.still ? options_.still_min_qp : 0);
-  // (Text mode ends a progressive keyframe without the intra picture: with
-  // refinement the tiles left at the first picture's quality are refined by
-  // the next; without, there is no such picture, see SharpenAfterProgressive.)
-  f.au = encoder_->Encode(picture_.view(), f.in.capture_time_us, f.key || (f.sharpen && !f.text));
+  f.au = encoder_->Encode(picture_.view(), f.in.capture_time_us, f.key || f.sharpen);
   f.picture_coded = f.au.has_value();
   if (f.au) {
     last_picture_us_ = f.in.capture_time_us;
     encoder_failures_ = 0;
   }
   if (f.au && f.text && mirror_) f.mirrored = f.au;
-  if (f.au && f.text) {
-    for (size_t idx = 0; idx < f.n_tiles; ++idx) ledger_[idx].stale &= static_cast<uint8_t>(~kStaleVideo);
+  if (f.au) {
+    // What the viewer takes from it is video from now on, except where a
+    // lossless rect of this frame is painted over it.
+    for (const auto& t : f.region_tiles) ledger_.TakenFromVideo(t.rect);
+    for (size_t i = 0; i < f.lossless_tiles.size(); ++i) ledger_.SetPixels(f.lossless_tiles[i].rect, f.lossless_px[i]);
   }
   if (!f.au && !f.key && encoder_->last_error().empty()) {
-    // The viewer does not get these tiles' new content with this frame.
-    if (f.text) {
-      for (const auto& t : f.video_tiles) ledger_[TileIndex(t)].stale |= kStaleVideo;
-    }
     // The encoder chose to drop this picture (VideoToolbox does at low
     // rates). Its references are intact and its input already holds this
     // frame, so the next picture carries these changes: send the rest of
     // the frame as usual and list its video tiles with the next picture.
     // (A full refresh here made the next frame a keyframe, which made the
     // encoder drop more: at 1 Mbps most frames were lost that way.)
-    // Text mode: not a part that holds pixels the viewer has exactly. That
-    // is the rect around the video cells of a tile sent by cells
-    // (CodeByCells): its text is flattened in the picture and went out
-    // with this frame, painted over the rect. Listed with a later picture,
-    // the rect is painted over the text instead, and nothing sent the text
-    // again: the tile counted as finished (a menu bar item stayed a block of
-    // its background colour for the rest of a 40 s clip). Such a tile is
-    // owed whole: its turn sends the cells and lists the rect together.
-    for (const auto& t : f.region_tiles) {
-      if (!f.text || !ledger_.MixOf(t.rect).exact) {
-        carry_video_tiles_.push_back(t);
-        continue;
+    // Text mode: the pixels say what the viewer does not have (kPxOld).
+    if (f.text) {
+      for (const auto& t : f.video_tiles) ledger_.MarkOld(t.rect);
+      for (const auto& t : f.retakes) {  // (not made: not counted)
+        for (int32_t x = t.rect.x; x < t.rect.right(); x += kCellSize) --ledger_.cell(x, t.rect.y).retakes;
       }
-      const size_t idx = TileIndex(t);
-      ledger_.Replace(t.rect, kPxPolished, kPxVideo);  // (not shown yet, whatever it was to become)
-      ledger_.Replace(t.rect, kPxPoor, kPxVideo);
-      ledger_[idx].stale |= kStaleText;
-      ledger_[idx].quality = kRough;
-      ledger_.Owe(idx);
+    } else {
+      for (const auto& t : f.region_tiles) ledger_.Carry(t);
     }
     std::lock_guard<std::mutex> lock(mu_);
     ++stats_.encoder_drops;
@@ -1974,10 +1798,9 @@ void HostSession::SendFrame(Frame& f) {
       !EncodeRegions(f.in, f.region_dirty, id, region_bytes, region_payload, region_pictures, region_us)) {
     // Give the areas back to the normal path: their tiles get re-sent from
     // the current frame in the next one.
-    for (const auto& reg : regions_.regions()) {
-      for (size_t idx : TilesOf(reg.rect)) pending_sharpen_.push_back(idx);
-    }
+    for (const auto& reg : regions_.regions()) ledger_.LeaveArea(reg.rect);
     regions_.Clear();
+    ledger_.SetAreas({});
     region_enc_.clear();
     region_bytes.clear();
     region_payload = region_pictures = 0;
@@ -2077,22 +1900,21 @@ void HostSession::SendFrame(Frame& f) {
   stats_.refreshed_tiles += f.refresh.size() - f.put_back - f.progressive_sent;
   stats_.progressive_tiles += f.progressive_sent;
   stats_.lossless_us_total += (f.t1 - f.t0) + (t3 - f.t2);
-  rough_waiting_ = false;
-  if (f.text) {
-    for (size_t idx = 0; idx < f.n_tiles && !rough_waiting_; ++idx) {
-      rough_waiting_ = ledger_.RoughWaiting(idx) && !InArea(idx);
-    }
-  }
 }
 
 // The picture that just went out, decoded as the viewer decodes it: each
-// 16 x 16 cell of finished (or poor) video the viewer took from it is
+// 16 x 16 cell of video that is no text (kPxTaken) the viewer took from it is
 // finished if it is within text_video_min_db of the screen, poor otherwise
 // (and taken again, see PlanRetakes).
 void HostSession::MeasureVideo(Frame& f) {
-  if (!mirror_ || !f.picture_coded) return;
+  if (!f.picture_coded) return;
   if (!f.text) {
-    mirror_->Lose();  // (the pictures of normal mode are not followed)
+    if (mirror_) mirror_->Lose();  // (the pictures of normal mode are not followed)
+    return;
+  }
+  const Rect screen{0, 0, width_, height_};
+  if (!mirror_) {
+    ledger_.Replace(screen, kPxTaken, kPxPolished);
     return;
   }
   const bool decoded = mirror_->Decode(*f.mirrored, f.in.capture_time_us, [&](const ImageView& picture) {
@@ -2107,7 +1929,12 @@ void HostSession::MeasureVideo(Frame& f) {
       if (cell.w > 0 && cell.h > 0) JudgeCell(f, picture, cell);
     }
   });
-  if (!decoded) ledger_.GiveUpPoor();
+  if (!decoded) {
+    // Nothing measures the pictures any more. What they are like is not known,
+    // and nothing is planned for it: not finished.
+    ledger_.Replace(screen, kPxTaken, kPxLimit);
+    ledger_.Replace(screen, kPxPoor, kPxLimit);
+  }
   if (mirror_->wants_keyframe()) force_keyframe_ = true;  // (nothing would be measured from here on)
 }
 
@@ -2146,7 +1973,7 @@ std::vector<uint8_t> HostSession::MarkTaken(const Frame& f) {
 // retake that gained less than 1 dB ended it, finished: a third of the
 // retakes after the first gain that much.)
 void HostSession::JudgeCell(Frame& f, const ImageView& picture, const Rect& cell) {
-  auto video = [&](uint8_t q, uint8_t taken) { return taken && (q == kPxPolished || q == kPxPoor || q == kPxLimit); };
+  auto video = [&](uint8_t q, uint8_t taken) { return taken && q >= kPxPolished && q <= kPxTaken; };
   double se = 0;
   int64_t n = 0;
   for (int32_t y = cell.y; y < cell.bottom(); ++y) {
@@ -2164,8 +1991,8 @@ void HostSession::JudgeCell(Frame& f, const ImageView& picture, const Rect& cell
   if (n == 0) return;
   const double db = se == 0 ? 99.0 : std::min(99.0, 10 * std::log10(255.0 * 255.0 * 3.0 * static_cast<double>(n) / se));
   const bool close = db >= options_.text_video_min_db;
-  const int tries = ledger_.retakes(cell.x, cell.y);
-  uint8_t& last = ledger_.measured(cell.x, cell.y);
+  const int tries = ledger_.cell(cell.x, cell.y).retakes;
+  uint8_t& last = ledger_.cell(cell.x, cell.y).measured;
   const uint8_t measured = TileLedger::MeasuredAs(db);
   const bool closer = tries == 0 || measured > last;
   const bool poor = !close && closer && tries < options_.text_video_retakes;
@@ -2181,10 +2008,7 @@ void HostSession::JudgeCell(Frame& f, const ImageView& picture, const Rect& cell
       if (video(q[x], tk[x])) q[x] = poor ? kPxPoor : close ? kPxPolished : kPxLimit;
     }
   }
-  if (poor) {
-    ++f.trace.poor_cells;
-    ledger_.NotePoor();
-  }
+  f.trace.poor_cells += poor;
 }
 
 Rect HostSession::TileRect(size_t idx) const {
@@ -2194,20 +2018,6 @@ Rect HostSession::TileRect(size_t idx) const {
   r.w = std::min(r.w, width_ - r.x);
   r.h = std::min(r.h, height_ - r.y);
   return r;
-}
-
-std::vector<size_t> HostSession::TilesOf(const Rect& r) const {
-  std::vector<size_t> out;
-  for (int32_t row = r.y / kTileSize; row * kTileSize < r.bottom() && row < differ_.rows(); ++row) {
-    for (int32_t col = r.x / kTileSize; col * kTileSize < r.right() && col < differ_.cols(); ++col) {
-      out.push_back(static_cast<size_t>(row) * differ_.cols() + col);
-    }
-  }
-  return out;
-}
-
-bool HostSession::InArea(size_t idx) const {
-  return regions_.RegionOf(static_cast<int32_t>(idx % differ_.cols()), static_cast<int32_t>(idx / differ_.cols())) >= 0;
 }
 
 uint8_t HostSession::QualityUnder(const Rect& r) const {
@@ -2247,11 +2057,17 @@ int64_t HostSession::RegionBitrate(const Rect& r) const {
 void HostSession::SetTextMode(bool on) {
   if (on == options_.text_mode) return;
   options_.text_mode = on;
-  // Exact colours again, and nothing stale: a full refresh.
+  // Exact colours again: a full refresh.
   if (!on) force_keyframe_ = true;
   // The mirror did not follow the pictures of normal mode: it measures
   // again from a keyframe.
   if (on && mirror_ && !mirror_->in_step()) force_keyframe_ = true;
+  if (on && ledger_.size() > 0) {
+    // What the tiles had planned the pixels say from here on.
+    for (const auto& t : ledger_.TakeCarried()) ledger_.MarkOld(t.rect);
+    for (size_t idx = 0; idx < ledger_.size(); ++idx) ledger_.SetRefine(idx, 0);
+    ledger_.Look();
+  }
   SetBitrate(options_.bitrate_bps);  // text_video_bps applies in text mode only
 }
 
@@ -2344,9 +2160,8 @@ void HostSession::FinishRegions(const std::vector<uint8_t>& busy,
                            ? options_.text_linger_us
                            : options_.region_params.linger_us);
   const auto closed = regions_.Update(busy, changed, now_us);
-  for (const auto& reg : closed) {
-    for (size_t idx : TilesOf(reg.rect)) pending_sharpen_.push_back(idx);
-  }
+  for (const auto& reg : closed) ledger_.LeaveArea(reg.rect);
+  ledger_.SetAreas(regions_.regions());
   // Encoders of areas that closed or were replaced by a larger one.
   std::erase_if(region_enc_, [&](const auto& kv) {
     for (const auto& reg : regions_.regions()) {

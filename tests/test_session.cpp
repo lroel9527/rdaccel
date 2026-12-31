@@ -1260,66 +1260,56 @@ TEST(Session, TextModeCodesMotionAsWithoutIt) {
   // A photo-like area that changes every frame, 20 kB pictures on a 20 Mbps
   // path, with the video following the bandwidth (text_video_bps 0; the
   // default fixed rate is TextModeCodesVideoAtAFixedBitrateWhateverThe
-  // Bandwidth): a picture every frame, as without text mode. What it leaves is not refined or polished (text_refine): the
-  // tiles that kept changing went to the encoder whole and stayed rough, so
-  // once they have been still for kRefreshDelay (6) frames they are owed and
-  // coded once more (split by cells, where there were text), all four in
-  // the same frame (they stopped together and the path takes them at once):
-  // one picture, then nothing. With text_refine they are refined and
-  // polished as without text mode.
-  for (const bool refine : {false, true}) {
-    auto [host_end, viewer_end] = transport::MakeLocalPipe();
-    constexpr int W = 320, H = 192, kFps = 30;
-    size_t pictures = 0;
-    int64_t bitrate = 0;
-    auto enc = std::make_unique<FakeEncoder>();
-    enc->pad = 20'000;
-    enc->pictures = &pictures;
-    enc->bitrate = &bitrate;
-    session::HostSession host(host_end.get(), std::move(enc), W, H,
-                              {.text_mode = true, .text_refine = refine, .text_video_bps = 0, .fps = kFps, .bitrate_bps = 20'000'000});
-    host.SetBitrate(20'000'000);
-    EXPECT_EQ(bitrate, 20'000'000);
-    std::vector<uint8_t> px(static_cast<size_t>(W) * H * 4, 250);
-    uint64_t t = 1'000'000;
-    host.OnFrame({{px.data(), W, H, W * 4}, {}, t});
-    uint32_t seed = 5;
-    constexpr int kFrames = 3 * kFps;
-    const size_t first = pictures;
-    for (int f = 0; f < kFrames; ++f) {
-      t += 1'000'000 / kFps;
-      for (int y = 0; y < 128; ++y) {
-        for (int x = 0; x < 128; ++x) {
-          seed = seed * 1103515245u + 12345u;
-          std::memcpy(&px[(static_cast<size_t>(y) * W + x) * 4], &seed, 3);  // noise: no palette
-        }
+  // Bandwidth): a picture every frame, as without text mode. What it leaves is
+  // not refined or polished: the tiles that kept changing went to the encoder
+  // without a look at their cells, so once they have been still for
+  // kRefreshDelay (6) frames they have their turn (split by cells, where there
+  // were text), all four in the same frame (they stopped together and the path
+  // takes them at once): one picture, then nothing.
+  auto [host_end, viewer_end] = transport::MakeLocalPipe();
+  constexpr int W = 320, H = 192, kFps = 30;
+  size_t pictures = 0;
+  int64_t bitrate = 0;
+  auto enc = std::make_unique<FakeEncoder>();
+  enc->pad = 20'000;
+  enc->pictures = &pictures;
+  enc->bitrate = &bitrate;
+  session::HostSession host(host_end.get(), std::move(enc), W, H,
+                            {.text_mode = true, .text_video_bps = 0, .fps = kFps, .bitrate_bps = 20'000'000});
+  host.SetBitrate(20'000'000);
+  EXPECT_EQ(bitrate, 20'000'000);
+  std::vector<uint8_t> px(static_cast<size_t>(W) * H * 4, 250);
+  uint64_t t = 1'000'000;
+  host.OnFrame({{px.data(), W, H, W * 4}, {}, t});
+  uint32_t seed = 5;
+  constexpr int kFrames = 3 * kFps;
+  const size_t first = pictures;
+  for (int f = 0; f < kFrames; ++f) {
+    t += 1'000'000 / kFps;
+    for (int y = 0; y < 128; ++y) {
+      for (int x = 0; x < 128; ++x) {
+        seed = seed * 1103515245u + 12345u;
+        std::memcpy(&px[(static_cast<size_t>(y) * W + x) * 4], &seed, 3);  // noise: no palette
       }
-      host.OnFrame({{px.data(), W, H, W * 4}, {}, t});
     }
-    EXPECT_EQ(pictures - first, static_cast<size_t>(kFrames)) << "text_refine " << refine;
-    const size_t before = pictures;
-    // Something is owed (a screen capture that sends no frames while the
-    // screen is still relies on this to have the last one submitted again).
-    EXPECT_TRUE(host.work_pending()) << "text_refine " << refine;
-    auto still = [&] {
-      t += 1'000'000 / kFps;
-      host.OnFrame({{px.data(), W, H, W * 4}, {}, t});
-    };
-    if (refine) {
-      for (int f = 0; f < 60 * kFps && host.work_pending(); ++f) still();
-      EXPECT_FALSE(host.work_pending());
-      EXPECT_GT(pictures, before + 8);  // refinement and the still-screen polish
-    } else {
-      for (int f = 0; f < 10; ++f) still();
-      EXPECT_EQ(pictures, before + 1);
-      EXPECT_FALSE(host.work_pending());
-    }
-    const size_t settled = pictures;
-    for (int f = 0; f < 10 * kFps; ++f) still();
-    EXPECT_EQ(pictures, settled) << "text_refine " << refine;
-    EXPECT_FALSE(host.work_pending()) << "text_refine " << refine;
-    PipeStopper stop{host_end, viewer_end};
+    host.OnFrame({{px.data(), W, H, W * 4}, {}, t});
   }
+  EXPECT_EQ(pictures - first, static_cast<size_t>(kFrames));
+  const size_t before = pictures;
+  // Something is owed (a screen capture that sends no frames while the
+  // screen is still relies on this to have the last one submitted again).
+  EXPECT_TRUE(host.work_pending());
+  auto still = [&] {
+    t += 1'000'000 / kFps;
+    host.OnFrame({{px.data(), W, H, W * 4}, {}, t});
+  };
+  for (int f = 0; f < 10; ++f) still();
+  EXPECT_EQ(pictures, before + 1);
+  EXPECT_FALSE(host.work_pending());
+  for (int f = 0; f < 10 * kFps; ++f) still();
+  EXPECT_EQ(pictures, before + 1);
+  EXPECT_FALSE(host.work_pending());
+  PipeStopper stop{host_end, viewer_end};
 }
 
 TEST(Session, LeavingTextModeRefreshesTheWholePicture) {
@@ -2469,11 +2459,10 @@ TEST(Session, TextModeSendsTextBesideAPhotoExactlyAndThePhotoOnce) {
   // Text beside a photo in the same tile (a caption, a file list next to a
   // thumbnail): the tile as a whole fits no palette. Looked at by cells, its
   // text goes out losslessly and the photo through the encoder, once: the
-  // tile is not refined or polished afterwards. Without the split (and with
-  // refinement, as before) the text came from the encoder, and went on
-  // costing pictures.
+  // tile is not refined or polished afterwards. Without the split the text
+  // comes from the encoder too.
   for (const bool split : {true, false}) {
-    TextRig rig({.text_mode = true, .split_cells = split ? 16 : 0, .text_refine = !split});
+    TextRig rig({.text_mode = true, .split_cells = split ? 16 : 0});
     rig.Settle();
     const size_t after_key = rig.pictures;
     const auto before = rig.host->stats();
@@ -2495,7 +2484,7 @@ TEST(Session, TextModeSendsTextBesideAPhotoExactlyAndThePhotoOnce) {
       EXPECT_EQ(rig.Diff(TextHalf(2, 1)), 0u);
     } else {
       EXPECT_EQ(lossless, 0u);
-      EXPECT_EQ(rig.pictures, after_key + 1 + 8 + 60);  // refinement and polish (the defaults)
+      EXPECT_EQ(rig.pictures, after_key + 1);
       EXPECT_FALSE(rig.host->work_pending());
       EXPECT_GT(rig.Diff(TextHalf(1, 0)), 0u);  // the text is the encoder's
       EXPECT_GT(rig.Diff(TextHalf(2, 1)), 0u);
@@ -2535,8 +2524,7 @@ TEST(Session, TextModeGivesTheEncoderTheScreenNextToThePhotoInsideASplitTile) {
 TEST(Session, TextModeSplitChangesNothingForTextAloneOrAPhotoAlone) {
   // Tiles that are text alone fit a palette as a whole and tiles that are a
   // photo alone have no cell to split out: as without the split, the same
-  // lossless rects and the same pictures. Only refinement and polish are
-  // gone (text_refine), which cost the photo its extra pictures.
+  // lossless rects and the same pictures.
   struct Run {
     uint64_t lossless = 0, lossless_bytes = 0;
     size_t pictures = 0;
@@ -2564,21 +2552,16 @@ TEST(Session, TextModeSplitChangesNothingForTextAloneOrAPhotoAlone) {
   for (const bool photo : {false, true}) {
     const Run now = run({.text_mode = true}, photo);
     const Run unsplit = run({.text_mode = true, .split_cells = 0}, photo);
-    const Run before = run({.text_mode = true, .split_cells = 0, .text_refine = true}, photo);
     const char* what = photo ? "photo" : "text";
     EXPECT_EQ(now.lossless, unsplit.lossless) << what;
     EXPECT_EQ(now.lossless_bytes, unsplit.lossless_bytes) << what;
     EXPECT_EQ(now.pictures, unsplit.pictures) << what;
-    EXPECT_EQ(now.lossless, before.lossless) << what;
-    EXPECT_EQ(now.lossless_bytes, before.lossless_bytes) << what;
     if (photo) {
       EXPECT_EQ(now.lossless, 0u);
       EXPECT_EQ(now.pictures, 1u);
-      EXPECT_GT(before.pictures, now.pictures);
     } else {
       EXPECT_EQ(now.lossless, 8u);  // each tile whole
       EXPECT_EQ(now.pictures, 0u);
-      EXPECT_EQ(before.pictures, 0u);
     }
   }
 }
@@ -2777,55 +2760,35 @@ TEST(Session, TextModeSplitsATileThatKeptChangingOnceItStops) {
 
 namespace {
 
-// A photo appears on a plain screen and stays: the pictures it costs, as
-// TextModeGivesAStillPhotoOnePictureAndNoPolish counts them.
+// A photo appears on a plain screen and stays: one picture, and none after it.
 // `end_keyframe` false: the photo is the first change after the keyframe of
-// a still screen and ends the progressive keyframe. With refinement
-// (text_refine) the picture that ends it (the "sharpen" picture, once per
-// keyframe) follows and takes the photo too; without, there is none.
+// a still screen.
 void ExpectOnePictureForAStillPhoto(bool end_keyframe) {
-  for (const bool refine : {false, true}) {
-    const size_t sharpen = end_keyframe || !refine ? 0 : 1;
-    TextRig rig({.text_mode = true, .text_refine = refine}, end_keyframe);
-    rig.Settle();
-    const size_t after_key = rig.pictures;
-    uint32_t seed = 53;
-    FillNoise(rig.px, TextRig::W, {0, 0, 128, 128}, seed);
-    rig.Frame();
-    EXPECT_EQ(rig.pictures, after_key + 1) << "text_refine " << refine;
-    // (The sharpen picture is not counted as work pending: it goes out
-    // with the next frame that is not skipped.)
-    if (sharpen == 0) EXPECT_EQ(rig.host->work_pending(), refine);
-    for (int f = 0; f < 20 * TextRig::kFps; ++f) rig.Frame();
-    EXPECT_FALSE(rig.host->work_pending());
-    if (!refine) {
-      EXPECT_EQ(rig.pictures, after_key + 1);
-    } else if (sharpen == 0) {
-      EXPECT_EQ(rig.pictures, after_key + 1 + 8 + 60);  // the defaults: refine_frames, still_refine_frames
-    } else {
-      EXPECT_GE(rig.pictures, after_key + 1 + 8 + 60);
-    }
-  }
+  TextRig rig({.text_mode = true}, end_keyframe);
+  rig.Settle();
+  const size_t after_key = rig.pictures;
+  uint32_t seed = 53;
+  FillNoise(rig.px, TextRig::W, {0, 0, 128, 128}, seed);
+  rig.Frame();
+  EXPECT_EQ(rig.pictures, after_key + 1);
+  EXPECT_FALSE(rig.host->work_pending());
+  for (int f = 0; f < 20 * TextRig::kFps; ++f) rig.Frame();
+  EXPECT_FALSE(rig.host->work_pending());
+  EXPECT_EQ(rig.pictures, after_key + 1);
 }
 
 }  // namespace
 
 TEST(Session, TextModeGivesAStillPhotoOnePictureAndNoPolish) {
-  // Text mode codes what is not text once (text_refine): a photo that
-  // appears gets one picture and none after it, however long the screen
-  // stays still. With text_refine it is refined (refine_frames) and
-  // polished (still_refine_frames) as without text mode.
+  // Text mode codes what is not text once: a photo that appears gets one
+  // picture and none after it, however long the screen stays still.
   ExpectOnePictureForAStillPhoto(/*end_keyframe=*/true);
 }
 
 TEST(Session, TextModeGivesAPhotoThatIsTheFirstChangeAfterTheKeyframeOnePictureToo) {
-  // When the photo is the first change after the keyframe of a still
-  // screen, the progressive keyframe ends with that frame. Up to 3.5.0 a
-  // picture followed that took what was not exact from the encoder once
-  // more (the "sharpen" picture), the photo too: two pictures. Text mode
-  // without refinement has no such picture (see
-  // TextModeLeavesTextBesideAPhotoExactWhenAKeyframeEnds): one picture, and
-  // none after it. With refinement the sharpen picture starts it, as before.
+  // Up to 3.5.0 a photo that was the first change after the keyframe of a
+  // still screen ended the progressive keyframe, and a picture followed that
+  // took what was not exact from the encoder once more, the photo too: two.
   ExpectOnePictureForAStillPhoto(/*end_keyframe=*/false);
 }
 
@@ -3269,16 +3232,15 @@ TEST(Session, TextModeTakesPoorVideoAgainWhenItComesBackFromTheCache) {
 // "Blurry while it moves, clear once it stops": what stands still is exact
 // (or measured) soon after it stopped, whatever else goes on around it.
 
-TEST(Session, TextModeSendsTheTextOfATileSentByCellsAgainWhenItsPictureIsDropped) {
+TEST(Session, TextModeSendsOnlyTheVideoOfADroppedPictureAgain) {
   // A tile of text with two cells of a photo in opposite corners goes by
   // cells: the text losslessly, the rect around the photo cells (the whole
   // tile) from the picture, where the text is flattened. The encoder drops
-  // that picture. The rect used to be listed with the next picture, which
-  // painted the flattened tile over the text the viewer had just received,
-  // and the tile counted as finished: on a real desktop a menu bar item
-  // stayed a block of its background colour until it next changed. Now the
-  // tile is owed whole, and its turn sends the text and lists the rect in
-  // one frame.
+  // that picture. Up to 3.4 the rect was listed with the next one, which
+  // painted the flattened tile over the text the viewer had just received (a
+  // menu bar item stayed a block of its background colour until it next
+  // changed), and up to 3.9 the tile was sent again with its text. The
+  // viewer has the text: only the photo's cells go with the next picture.
   TextRig rig({.text_mode = true});
   rig.Settle();
   uint32_t seed = 71;
@@ -3292,13 +3254,128 @@ TEST(Session, TextModeSendsTheTextOfATileSentByCellsAgainWhenItsPictureIsDropped
   rig.Frame();
   EXPECT_EQ(rig.pictures, before);  // dropped
   EXPECT_EQ(rig.Diff(text), 0u);    // the text came with the frame
+  EXPECT_EQ(rig.host->ShownQuality(text), 0);
+  EXPECT_EQ(rig.host->ShownQuality(tile), 2);  // the photo's cells did not
   EXPECT_TRUE(rig.host->work_pending());
+  const uint64_t lossless = rig.host->stats().lossless_tiles;
   rig.Settle();
-  EXPECT_GT(rig.pictures, before);
+  EXPECT_EQ(rig.pictures, before + 1);
+  EXPECT_EQ(rig.host->stats().lossless_tiles, lossless);  // no text again
   EXPECT_EQ(rig.Diff(text), 0u);
   EXPECT_EQ(rig.host->ShownQuality(text), 0);
   EXPECT_EQ(rig.host->ShownQuality(tile), 1);  // the photo cells: finished video
   EXPECT_FALSE(rig.host->work_pending());
+}
+
+namespace {
+
+// Twelve tiles in a row or two of a 512 x 192 screen, each with a strip at its
+// left that is new in every frame (`strip` false: it stands) and text in the
+// rest of it.
+struct BusyStrips {
+  static constexpr int W = 512, H = 192, kFps = 30;
+  std::unique_ptr<transport::LocalPipeEndpoint> host_end, viewer_end;
+  FakeEncoder* encoder = new FakeEncoder();
+  std::unique_ptr<session::HostSession> host;
+  std::vector<uint8_t> px = std::vector<uint8_t>(static_cast<size_t>(W) * H * 4, 245);
+  uint64_t t = 1'000'000;
+  uint32_t seed = 83;
+  BusyStrips() {
+    auto [a, b] = transport::MakeLocalPipe();
+    host_end = std::move(a);
+    viewer_end = std::move(b);
+    host = std::make_unique<session::HostSession>(
+        host_end.get(), std::unique_ptr<FakeEncoder>(encoder), W, H,
+        session::HostOptions{.text_mode = true, .fps = kFps, .bitrate_bps = 20'000'000});
+    for (size_t i = 3; i < px.size(); i += 4) px[i] = 255;
+    host->OnFrame({{px.data(), W, H, W * 4}, {}, t});
+    for (int f = 0; f < 10; ++f) Frame(false, false);
+  }
+  ~BusyStrips() {
+    host_end.reset();
+    viewer_end.reset();
+  }
+  static Rect Text(int k) { return {k % 6 * 64 + 16, k / 6 * 64, 48, 64}; }
+  void Frame(bool strip, bool text) {
+    for (int k = 0; k < 12; ++k) {
+      if (strip) FillNoise(px, W, {k % 6 * 64, k / 6 * 64, 16, 64}, seed);
+      if (text) FillStrokes(px, W, Text(k), seed);
+    }
+    t += 1'000'000 / kFps;
+    host->OnFrame({{px.data(), W, H, W * 4}, {}, t});
+  }
+  int WorstText() const {
+    int worst = 0;
+    for (int k = 0; k < 12; ++k) worst = std::max(worst, host->ShownQuality(Text(k)));
+    return worst;
+  }
+};
+
+}  // namespace
+
+TEST(Session, TextModeMakesTextThatRestsExactBesideWhatGoesOnMoving) {
+  // Text moves with everything around it and goes as video. It comes to rest,
+  // while a strip in each of its tiles goes on. Up to 3.9 what a tile was owed
+  // waited until all of it had rested, and the text stayed soft beside the
+  // strip for as long as that moved.
+  BusyStrips rig;
+  for (int f = 0; f < 4; ++f) rig.Frame(true, true);
+  EXPECT_EQ(rig.WorstText(), 2);  // in motion: video
+  int frames = 0;
+  while (rig.WorstText() != 0 && frames < 30) {
+    rig.Frame(true, false);
+    ++frames;
+  }
+  EXPECT_LE(frames, 6);  // 100 ms of rest, then its turn
+  const uint64_t lossless = rig.host->stats().lossless_tiles;
+  for (int f = 0; f < 10; ++f) rig.Frame(true, false);
+  EXPECT_EQ(rig.WorstText(), 0);
+  EXPECT_EQ(rig.host->stats().lossless_tiles, lossless);  // and it is sent once
+}
+
+TEST(Session, TextModeDoesNotLetTextWaitForPicturesTheEncoderDrops) {
+  // Text in motion went as video, and the encoder drops that picture and all
+  // that follow, as VideoToolbox does for a while after a keyframe on a slow
+  // path. What the viewer lacks waits for the next picture (kPxOld), but text
+  // must not: it has its turn once it has rested, as if the picture had come.
+  BusyStrips rig;
+  for (int f = 0; f < 4; ++f) {
+    rig.encoder->drop_next = true;
+    rig.Frame(false, true);
+  }
+  EXPECT_EQ(rig.WorstText(), 2);
+  for (int f = 0; f < 5; ++f) {
+    rig.encoder->drop_next = true;
+    rig.Frame(false, false);
+  }
+  EXPECT_EQ(rig.WorstText(), 0);
+}
+
+TEST(Session, TextModeLeavesNothingUnfinishedWithoutWorkForIt) {
+  // Tiles of text and photo cells change now and then while the encoder drops
+  // a third of its pictures. Whatever came of it, work is pending until every
+  // cell is final. (The rule itself, whatever path a cell took.)
+  TextRig rig({.text_mode = true});
+  rig.Settle();
+  uint32_t seed = 97;
+  auto dice = [&](uint32_t n) { return (seed = seed * 1103515245u + 12345u) >> 16 & 0x7fff ? (seed >> 16) % n : 0u; };
+  for (int round = 0; round < 40; ++round) {
+    for (uint32_t k = 0; k < 1 + dice(6); ++k) {
+      const Rect cell{static_cast<int32_t>(dice(16)) * 16, static_cast<int32_t>(dice(8)) * 16, 16, 16};
+      dice(2) ? FillStrokes(rig.px, TextRig::W, cell, seed) : FillNoise(rig.px, TextRig::W, cell, seed);
+    }
+    rig.encoder->drop_next = dice(3) == 0;
+    rig.Frame();
+    if (dice(4) != 0) continue;
+    rig.encoder->drop_next = false;
+    rig.Settle(1);
+    ASSERT_FALSE(rig.host->work_pending());
+    for (int y = 0; y < TextRig::H; y += 16) {
+      for (int x = 0; x < TextRig::W; x += 16) {
+        ASSERT_LE(rig.host->ShownQuality({x, y, 16, 16}), 1) << "round " << round << ", cell " << x << "," << y;
+      }
+    }
+  }
 }
 
 namespace {
