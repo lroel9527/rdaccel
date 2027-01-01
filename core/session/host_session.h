@@ -208,10 +208,18 @@ struct HostOptions {
   // 8 Mbps). A QP floor instead (44, 51) blurred text that goes as video (on
   // colour or translucent backgrounds) even when still. 0: follow the
   // estimate (up to 3.5.2).
-  // A video area's encoder gets all of it, whatever the area's size. Up to
-  // 3.6.2 it got its share by size, a quarter at least: 250 kbps for the
-  // area a real scroll opens over a translucent toolbar and the top rows of
-  // the page under it (see RegionBitrate).
+  // For a picture of up to 1408 x 880 pixels, where all of that was measured.
+  // A larger one gets more, by the power 0.75 of its pixels (2.83 Mbps at
+  // 2816 x 1760), but at most half the bandwidth where that is more than
+  // this. Up to 3.11.0 a Retina desktop had the 1 Mbps as well, a quarter of
+  // the bits for every pixel: of a fast scroll the encoder dropped 34 to 118
+  // pictures, and blocks of an earlier scroll position stood in the page
+  // (4 Mbps; the same scroll at 1x: none). In proportion to the pixels
+  // (4 Mbps) it is no better on a good link and costs up to 8% more.
+  // A video area's encoder goes by the area's own pixels, so it gets this at
+  // least. Up to 3.6.2 it got its share by size, a quarter at least: 250 kbps
+  // for the area a real scroll opens over a translucent toolbar and the top
+  // rows of the page under it (see RegionBitrate).
   int64_t text_video_bps = 1'000'000;
   // Text mode: the video encoders are told how many pictures a second really
   // come (those of the last second), this many at least. VideoToolbox shares
@@ -475,6 +483,7 @@ class HostSession {
   void FinishRegions(const std::vector<uint8_t>& busy, const std::vector<uint8_t>& changed, uint64_t now_us);
   void RestRegions(const std::string& why, uint64_t now_us);
   int64_t VideoBitrate() const;
+  int64_t TextVideoBitrate(int32_t width, int32_t height) const;
   // What an encoder is told before the picture captured at `now_us`.
   int ExpectedRate(PictureRate& pictures, uint64_t now_us) const;
   int64_t RegionBitrate(const Rect& r) const;

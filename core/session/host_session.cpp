@@ -2032,8 +2032,20 @@ uint8_t HostSession::QualityUnder(const Rect& r) const {
 }
 
 int64_t HostSession::VideoBitrate() const {
-  if (options_.text_mode && options_.text_video_bps > 0) return std::min(options_.text_video_bps, options_.bitrate_bps);
+  if (options_.text_mode && options_.text_video_bps > 0) return TextVideoBitrate(width_, height_);
   return options_.bitrate_bps;
+}
+
+// Text mode: what the encoder of a picture this large gets (HostOptions::
+// text_video_bps).
+int64_t HostSession::TextVideoBitrate(int32_t width, int32_t height) const {
+  constexpr double kPixels = 1408.0 * 880;  // what text_video_bps was measured on
+  const double larger = std::max(1.0, static_cast<double>(width) * height / kPixels);
+  const auto wanted = static_cast<int64_t>(static_cast<double>(options_.text_video_bps) * std::pow(larger, 0.75));
+  // Half the bandwidth at most: with all of it a scroll at 2x on 3 Mbps
+  // showed half as many pictures, as the text had to wait for the video.
+  const int64_t most = std::max(options_.text_video_bps, options_.bitrate_bps / 2);
+  return std::min({wanted, most, options_.bitrate_bps});
 }
 
 int HostSession::ExpectedRate(PictureRate& pictures, uint64_t now_us) const {
@@ -2043,16 +2055,17 @@ int HostSession::ExpectedRate(PictureRate& pictures, uint64_t now_us) const {
 }
 
 int64_t HostSession::RegionBitrate(const Rect& r) const {
-  // Text mode: text_video_bps, like the full-screen encoder. It is the rate
-  // below which the encoder drops pictures (HostOptions::text_video_bps),
-  // and that does not go down with the size of the picture: with its share
+  // Text mode: as a picture of its own (TextVideoBitrate), so text_video_bps
+  // at least. That is the rate below which the encoder drops pictures, and it
+  // does not go down with the size of a small one: with its share
   // by size the area of a real scroll (576 x 128 of 1408 x 880) had
   // 250 kbps and its encoder dropped 48 of 743 pictures; over the clip's
   // 1284 frames 17092 cells (16 x 16, counted in every frame) were more
   // than 20 dB from the screen in the area or copied out of it. At
   // 500 kbps 2300, at 1 Mbps none.
   if (options_.text_mode && options_.text_video_bps > 0) {
-    return options_.region_bitrate_bps > 0 ? std::min(options_.region_bitrate_bps, VideoBitrate()) : VideoBitrate();
+    const int64_t bps = TextVideoBitrate(r.w, r.h);
+    return options_.region_bitrate_bps > 0 ? std::min(options_.region_bitrate_bps, bps) : bps;
   }
   const double share = 2.0 * r.w * r.h / (static_cast<double>(width_) * height_);
   int64_t bps = static_cast<int64_t>(static_cast<double>(VideoBitrate()) * std::clamp(share, 0.25, 1.0));

@@ -1880,6 +1880,30 @@ TEST(Session, TextModeCodesVideoAtAFixedBitrateWhateverTheBandwidth) {
   PipeStopper stop2{host_end2, viewer_end2};
 }
 
+TEST(Session, TextModeGivesTheVideoOfARetinaDesktopMoreBitrate) {
+  // text_video_bps is for a 1408 x 880 desktop. The same desktop at 2x has
+  // four times the pixels: with as many bits the encoder dropped pictures
+  // while a page scrolled, and blocks of an earlier scroll position stood in
+  // it. More by the power 0.75 of the pixels, at most half the bandwidth, and
+  // never less than a 1x desktop gets there.
+  auto rate_of = [](int w, int h, int64_t bandwidth) {
+    auto [host_end, viewer_end] = transport::MakeLocalPipe();
+    int64_t bitrate = 0;
+    auto enc = std::make_unique<FakeEncoder>();
+    enc->bitrate = &bitrate;
+    session::HostSession host(host_end.get(), std::move(enc), w, h, {.text_mode = true, .bitrate_bps = bandwidth});
+    PipeStopper stop{host_end, viewer_end};
+    return static_cast<double>(bitrate) / 1e6;
+  };
+  EXPECT_EQ(rate_of(1408, 880, 8'000'000), 1.0);
+  EXPECT_EQ(rate_of(1218, 728, 8'000'000), 1.0);  // a smaller one needs as much
+  EXPECT_NEAR(rate_of(2816, 1760, 20'000'000), 2.83, 0.01);
+  EXPECT_NEAR(rate_of(2816, 1760, 8'000'000), 2.83, 0.01);
+  EXPECT_EQ(rate_of(2816, 1760, 4'000'000), 2.0);  // text has the other half
+  EXPECT_EQ(rate_of(2816, 1760, 1'500'000), 1.0);
+  EXPECT_EQ(rate_of(2816, 1760, 300'000), 0.3);
+}
+
 TEST(Session, TextModeGivesAVideoAreaTheWholeVideoBitrate) {
   // Data saver: an area's encoder gets text_video_bps like the full-screen
   // one, not its share by size (here 6 of 20 tiles: 0.6 of the bitrate
@@ -1923,6 +1947,49 @@ TEST(Session, TextModeGivesAVideoAreaTheWholeVideoBitrate) {
     EXPECT_EQ(now, text ? 300'000 : 180'000);
     host.SetBitrate(8'000'000);
     EXPECT_EQ(now, text ? 1'000'000 : 4'800'000);
+    PipeStopper stop{host_end, viewer_end};
+  }
+}
+
+TEST(Session, TextModeGivesALargeVideoAreaMoreBitrate) {
+  // ... by the area's own pixels, as it is a picture of its own: a film in a
+  // small window of a Retina desktop costs what it costs on any other.
+  for (const bool large : {false, true}) {
+    auto [host_end, viewer_end] = transport::MakeLocalPipe();
+    constexpr int W = 2816, H = 1760;
+    session::HostOptions opts;
+    opts.text_mode = true;
+    opts.bitrate_bps = 20'000'000;
+    int64_t at_open = 0;
+    int32_t pixels = 0;
+    opts.region_encoder_factory = [&](const codec::EncoderConfig& c, std::string*) {
+      at_open = c.bitrate_bps;
+      pixels = c.width * c.height;
+      return std::make_unique<FakeEncoder>();
+    };
+    opts.region_params.window = 4;
+    opts.region_params.min_busy = 2;
+    opts.region_params.confirm = 1;
+    session::HostSession host(host_end.get(), std::make_unique<FakeEncoder>(), W, H, opts);
+    std::vector<uint8_t> px(static_cast<size_t>(W) * H * 4, 50);
+    uint64_t t = 1'000'000;
+    ASSERT_TRUE(host.OnFrame({{px.data(), W, H, W * 4}, {}, t}));
+    const int w = large ? 2560 : 640, h = large ? 1536 : 384;
+    uint32_t seed = 1;
+    for (int i = 0; i < 6; ++i) {
+      for (int y = 64; y < 64 + h; ++y) {
+        for (int x = 64; x < 64 + w; ++x) {
+          seed = seed * 1664525u + 1013904223u;
+          std::memcpy(&px[(static_cast<size_t>(y) * W + x) * 4], &seed, 3);
+        }
+      }
+      t += 16'667;
+      ASSERT_TRUE(host.OnFrame({{px.data(), W, H, W * 4}, {}, t}));
+    }
+    ASSERT_EQ(host.stats().regions_opened, 1u) << "large " << large;
+    const double more = large ? std::pow(pixels / (1408.0 * 880), 0.75) : 1;
+    EXPECT_NEAR(static_cast<double>(at_open) / 1e6, more, 0.01) << pixels;
+    if (large) EXPECT_GT(more, 2);
     PipeStopper stop{host_end, viewer_end};
   }
 }
